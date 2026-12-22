@@ -47,14 +47,26 @@ every backlog status; **devs** each work one item in its own worktree.
    single word `None`. Where the manifest sets `[close] require_setup = true`, the
    PO's `po close` refuses an item without it.
 2a. An item that changes or replaces a behaviour updates or deletes the tests that pinned the old behaviour, in the same commit. A new test is added beside them only for what is new. Report lists the tests changed or deleted (names) or says `none pinned the old behaviour`.
+2c. **Test rigs** (a script that starts processes and waits on them) source `lib/po/rig.sh` and
+   route every wait through it: `rig_wait <pid|cmd> <timeout>` returns the moment the watched
+   process exits non-zero, with its last output lines, and never waits out the timeout after a
+   failure (124 only when the timeout truly passes); `rig_fail <msg>` prints the error, kills the
+   rig's child processes and exits 1. A plain error must end the rig at once, never look like a hang.
+   Every wait loop calls `rig_progress <msg>` at least every 60 s (`rig_wait` does it for you), so a
+   rig never prints nothing for longer than the watchdog's limit; a watchdog reads that limit from
+   `rig_silence_limit` (`[rig] silence` in po.toml, default 400), never from a number of its own.
 3. `po status` first: a `needs rebase` on your branch line means main moved,
    so `git rebase <main>` before you stamp (a stamp of a branch behind main is re-done
    after the rebase anyway). Then `po stamp` in the worktree; on exit 4, fix and run it again.
+   A manifest with `[stamp] evidence = [...]` makes `po stamp` read each named file's first line (`commit <id>` naming HEAD, `-dirty` exactly when dirty) after the gate and copy it into the block as an `evidence` line; a file of another commit fails the stamp (exit 4): rerun the rig at the current HEAD.
 3a. **Tiered gate** (where the manifest sets `[stamp] tier = "fast"`): your `po stamp` runs
    only the test files whose `# covers:` line names a file you changed, plus the smoke set;
    the block says `tier: fast, <n> of <m> checks`, or `tier: full (fast fell back: ...)`
    when a changed file is covered by no test. A new test file gets its own `# covers:`
-   line (the paths it exercises) in its first 30 lines. `po land` stamps the full suite;
+   line (the paths it exercises) in its first 30 lines. po-kit's own public suite is split
+   into section files, `tests/test-*.sh` (each with a `# covers:` and a `# needs: tests/lib.sh`
+   line; the helpers are in `tests/lib.sh`), which a fast stamp runs only when selected,
+   beside the blocks left in `tests/run.sh`, which always run. `po land` stamps the full suite;
    a `STAMP FAILED` from it after your fast stamp passed means a test outside your
    `# covers:` lines broke: fix it and widen the line in the same commit. `po close` by
    hand needs `po stamp --tier full`.
@@ -92,11 +104,33 @@ printed); `po close --commit` with a body built from the stamp, the record and t
 `Memory:` line, else `nothing new learned`), the changelog block as one more file of the same
 admin commit (`po close --changelog-file`, under `[close] changelog`); then the `[land] push`
 command (a failure is exit 7, the close stands; no key, no push). stdout is one line, `land:
-OK|REFUSED|CONFLICT|STAMP FAILED|CLOSE FAILED|PUSH FAILED ...`; `--dry-run` prints every check
-and step and runs nothing. It judges nothing: SPEC MET stays the reviewer's, the diff read the
+OK|REFUSED|CONFLICT|STAMP FAILED|CLOSE FAILED|PUSH FAILED ...`; the `PUSH FAILED` line carries
+the cause, `land: PUSH FAILED (exit N) push: <the command> output: <l1> / <l2> / ...` (the last 5
+non-empty lines of the command's output, or `(none)`; a URL's user and password shown as `***`),
+so read it before asking for the log; `--dry-run` prints every check
+and step and runs nothing. When main gains only admin commits while the land's stamp runs (an item
+opened, a status, a backlog row), none of them changing a path the item changes or a path the gate
+reads (the manifest; with `[stamp.fast] ignore`, every path outside its entries; without it,
+`po.toml`, `lib/`, `bin/`, `tests/`, `private/` and `[stamp] test_files`), the land rebases the
+stamped tip over them and keeps its stamp (v0.247): stderr says `land: main advanced by <n> admin
+commit(s) during the stamp (<hashes>); rebased <old> to <new>, stamp kept` and the close body
+names both tips. A project may list subject prefixes in `[land] keep_prefixes` (v0.276, e.g.
+`["spec:"]`): commits starting with one count as admin for this rule, the path rules still apply,
+and the line says `admin or spec commit(s)`. Any other advance ends as before, `land: CLOSE FAILED (exit 5) REBASE
+REQUIRED ...`, and a second advance during that rebase ends `land: REFUSED main moved twice
+during the stamp; run po land again` (exit 6, nothing closed): in both cases run `po land` again.
+A by-hand `po close` still refuses a branch behind main, by an admin commit too. It judges nothing: SPEC MET stays the reviewer's, the diff read the
 PO's (after the land), and an item that waits on a ruling is held, never landed.
 
 **Gradle projects.** With `[gate] test_format = "gradle"` the stamp counts tests from the JUnit XML reports (`[gate] test_results_glob`, default `build/test-results/**/*.xml`) the test leg wrote, only those newer than the leg's start. Gradle skips an up-to-date test task and then writes no new reports, which exits 4 ("no test report newer than its start"): the leg's command must force the run (for example by running the clean-test task first).
+
+**One stamp at a time.** `po stamp` holds a per-host, per-user lock (`PO_STAMP_LOCK`; default `$XDG_RUNTIME_DIR/po-stamp.lock` if that directory is writable, else `${TMPDIR:-/tmp}/po-stamp.lock`; `/tmp` may be private to a sandbox, so a shared host needs `PO_STAMP_LOCK` on a path every runner can write; a lock that cannot be opened prints `po stamp: cannot open the stamp lock <path>; stamps are not serialised` and the stamp goes on) while its gate runs; a second stamp prints `po stamp: queued behind <repo> <item> (pid <n>, running <m> s)` and waits (its block then shows `queued <n>s`), up to `[stamp] lock_wait_secs` (default 3600), then exits 75 with no gate file: wait and rerun, never start stamps in parallel by hand. `PO_STAMP_LOCK_HELD=1` skips the lock. **One lock order (v0.253):** the stamp lock first, the display lock second. A stamp started under a display lock that some wrapper already took (`PO_DISPLAY_LOCK_HELD` set) does not wait for a busy stamp lock: it prints `po stamp: the display lock is held ...; giving up now ...` and exits 75. Start the stamp itself through the display runner (so the runner takes the stamp lock before the display), not a script that stamps inside one. **A stamp refuses with exit 6** when its item was landed under it: `po stamp: <item> was landed or removed while this stamp waited (worktree gone | status DONE); nothing to stamp`, or `po: <dir> no longer exists (the item may have been landed); nothing to stamp` from a removed directory. Nothing is written and the lock is released; this is not a gate failure, so do not rerun it: the item is closed.
+
+**A killed stamp cleans up after itself.** `po stamp` stopped by SIGTERM, SIGINT or SIGHUP stops its leg's scope, frees the stamp lock and exits 128 plus the signal (`po stamp: terminated by <signal>; leg <name> stopped`); after a SIGKILL the host's next stamp stops the leftover `po-stamp-<pid>-*` scope. Stop a stamp with a plain `kill <pid>`; never `kill -9` it.
+
+**A running stamp is visible.** While a stamp runs, `po status` prints `stamp running: leg <name> <m>m<s>s, total <m>m<s>s` under its item (the leg it is in, how long that leg has run, how long the stamp has run), and after it `last stamp: <total> (slowest leg <name> <m>m<s>s)` from the events log; `po status --json` carries the same as `stamp` and `last_stamp`. Before you ask whether a gate hangs or rerun it, read that line: a leg far over its usual time is the one to report. The stamp keeps the line in `po-stamp-progress/<item>` in the repository's common git directory and removes it when it ends; never write or delete that file by hand.
+
+**A gate that needs no display (v0.246).** `[gate] display = "none"` in the manifest says the gate opens no window of its own (the only value; `po stamp` ignores it). The host's `run-scoped` then takes no display lock for `po stamp` or `po land` of that repo, and prints `run-scoped: gate needs no display; display lock not taken`. A repo whose tests open windows starts each one through `run-scoped` itself, so the lock is held only while a window is open.
 
 **Slow gate trigger.** Every stamp event records the seconds it took, and `po events` and the dashboard mark a run over `[stamp] slow_after` (default 300) as `slow`. When a gate goes over about 5 minutes, the PO adopts the tiered gate (v0.182: `[stamp] tier` and `[stamp.fast]`, a `# covers:` line per test file): item stamps run fast, `po land` and `po close` want a full stamp at the tip, and `po release <N> --write` wants a full stamp of main's tip in the main checkout (`po stamp --tier full` there first; the release commit then touches only `CHANGELOG.md`). `po events` marks a fast run `fast`; `po events --trend` counts full stamps only.
 

@@ -826,6 +826,29 @@ class TeamRedraw(ReportsRedraw):
     screen; hidden, it is marked dirty and redrawn once when Team is shown. visible() says whether Team is on screen."""
 
 
+def team_arrived(app, text, team):
+    """What Dashboard.on_team does with a Team fetch (v0.209, kept here so the tests drive it): a real change goes to
+    the Team gate; a change of only the idle minutes moves the idle labels on in place; a changed roster redraws the
+    Reports (v0.143). app holds the widgets and state (team, team_text, team_idle, team_redraw, team_error, ...)."""
+    app.team_failed = False
+    app.team_error.set_visible(False)
+    if text != app.team_text:
+        roster = {r.get("agent") for r in app.team}
+        same = team_same(app.team if app.team_text is not None else None, team)
+        app.team_text, app.team = text, team
+        if same:  # only the idle minutes moved: no card is rebuilt, the idle texts move on (v0.209)
+            rows = {r["agent"]: r for r in team_rows(team)}
+            for agent, label in app.team_idle.items():
+                if rows.get(agent, {}).get("kind") == "idle":
+                    label.set_text(rows[agent]["status"])
+        else:
+            app.team_redraw.fetched(True)  # redraws now with Team on screen, else when it is shown
+        if {r.get("agent") for r in team} != roster:
+            app.redraw_reports()  # first-try counts only the roster's agents (v0.143)
+    app.show_status()
+    return False
+
+
 # ---- the decisions view ----------------------------------------------------
 
 
@@ -848,7 +871,7 @@ _PROJECT_STATUSES_DOING = {"DOING", "PAUSED", "BLOCKED"}
 
 def parse_projects(text):
     """The projects feed: a JSON array of {project, error?, last_event?, release?, items: [{item, title?, status, agents: [],
-    released?, setup_open?, last_event?}]}. Tolerant: a wrong-typed optional field reads as absent."""
+    released?, setup_open?, last_event?, idle_hours?, stamp?, last_stamp?}]}. Tolerant: a wrong-typed optional field reads as absent."""
     text = (text or "").strip()
     if not text:
         return []
@@ -885,6 +908,8 @@ def parse_projects(text):
                 "setup_open": setup_open(it),
                 "last_event": it.get("last_event") if isinstance(it.get("last_event"), str) and it.get("last_event") else None,
                 "idle_hours": idle_hours(it),
+                "stamp": stamp_running(it),
+                "last_stamp": last_stamp(it),
             })
         le = entry.get("last_event")
         if le is not None and not isinstance(le, str):
@@ -924,6 +949,59 @@ def idle_label(item):
     if n is None:
         return None
     return ("active" if n < 1 else "idle %dh" % n, n >= STALLED_IDLE_HOURS)
+
+
+def _whole_seconds(n):
+    return isinstance(n, int) and not isinstance(n, bool) and n >= 0
+
+
+def stamp_running(item):
+    """The item's `stamp` (v0.248, as `po status --json` gives it): {leg, leg_seconds, total_seconds} of a stamp running
+    when the feed was built; absent or unreadable = None."""
+    st = (item or {}).get("stamp")
+    if not isinstance(st, dict) or not isinstance(st.get("leg"), str) or not st["leg"].strip():
+        return None
+    if not _whole_seconds(st.get("leg_seconds")) or not _whole_seconds(st.get("total_seconds")):
+        return None
+    return {"leg": st["leg"].strip(), "leg_seconds": st["leg_seconds"], "total_seconds": st["total_seconds"]}
+
+
+def last_stamp(item):
+    """The item's `last_stamp` (v0.248): {seconds, leg, leg_seconds}, its newest finished stamp's time and slowest leg;
+    absent or unreadable = None (unknown, never 0)."""
+    st = (item or {}).get("last_stamp")
+    if not isinstance(st, dict) or not isinstance(st.get("leg"), str) or not st["leg"].strip():
+        return None
+    if not _whole_seconds(st.get("seconds")) or not _whole_seconds(st.get("leg_seconds")):
+        return None
+    return {"seconds": st["seconds"], "leg": st["leg"].strip(), "leg_seconds": st["leg_seconds"]}
+
+
+def minsec_text(n):
+    """3m12s, 0m07s, 75m10s: the one shape of the stamp lines' times, as `po status` prints them."""
+    return "%dm%02ds" % (n // 60, n % 60)
+
+
+def stamp_running_text(st):
+    """`stamp running: leg test 1m15s, total 3m20s`, the line `po status` prints; "" when no stamp runs. The times are
+    as of the feed, not of now: the line never counts on its own."""
+    st = stamp_running({"stamp": st})
+    if st is None:
+        return ""
+    return "stamp running: leg %s %s, total %s" % (st["leg"], minsec_text(st["leg_seconds"]), minsec_text(st["total_seconds"]))
+
+
+def last_stamp_text(st):
+    """`last stamp: 4m12s (slowest leg test 3m10s)`, the line `po status` prints; "" when the item has none."""
+    st = last_stamp({"last_stamp": st})
+    if st is None:
+        return ""
+    return "last stamp: %s (slowest leg %s %s)" % (minsec_text(st["seconds"]), st["leg"], minsec_text(st["leg_seconds"]))
+
+
+def stamp_lines(item):
+    """The stamp lines of an open item's row, running first; [] when the feed gives neither fact."""
+    return [t for t in (stamp_running_text((item or {}).get("stamp")), last_stamp_text((item or {}).get("last_stamp"))) if t]
 
 
 def setup_open(item):
@@ -2542,7 +2620,8 @@ def project_state_reconcile(state, projects):
 def project_screen(pr, key="all", now=None):
     """What a project screen shows: header (name, light and its word), the filter buttons with their counts, and one
     row per item, newest first (the feed's order reversed: a backlog lists its oldest item first). Agents are as the
-    feed gives them; none = a muted dash (agents empty, dash true). empty is what an empty filter says."""
+    feed gives them; none = a muted dash (agents empty, dash true). empty is what an empty filter says. stamp_lines
+    (v0.248) is an open item's muted lines under its title: a stamp running, then its last stamp; [] for the rest."""
     items = pr.get("items") or []
     counts = project_counts(items)
     light = project_light(pr.get("last_event"), now)
@@ -2565,6 +2644,7 @@ def project_screen(pr, key="all", now=None):
                      "item": it.get("item", ""), "title": it.get("title", ""), "status": status, "note": note,
                      "full": full, "agents": agents, "setup": setup,
                      "live": status == "DOING" and bool(agents),
+                     "stamp_lines": stamp_lines(it) if status in _PROJECT_STATUSES_DOING else [],
                      "dash": not agents})
     name = str(pr.get("project", ""))
     release = release_label(pr)

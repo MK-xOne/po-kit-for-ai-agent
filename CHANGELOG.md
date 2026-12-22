@@ -16,6 +16,200 @@ one row per step or per group of steps.
 
 ## Unreleased
 
+## Release 36 (2026-12-22): a test suite that runs in parallel, tests that can fail, and `po land` that keeps its stamp
+
+### Setup after install
+
+None.
+
+**Agents:** wait for a running or queued stamp to end before `po close`, `po land` or `po prune` on its item (v0.269); a stamp killed by a signal stops its legs (v0.254); `run-scoped --log` returns when its command does (v0.265); a stamp on a dirty tree says `uncommitted: <N> files` (v0.268); a `PO_TESTS_JOBS` run of the private tests is the default (v0.271). **Adopt:** `[land] keep_prefixes = ["spec:"]` in a project whose PO commits specs on main while items stamp (v0.276); each project adopts it by its PO's admin commit.
+
+### Private test review: source greps become runs, weak oracles are pinned, duplicates go (v0.274, 2026-12-22)
+Test-only change in the private test files. Checks that read a script's source or a unit's text (a prompt wording, a docstring, `one=True`, a constant, a `dms list` call, a read-through-the-cache call) now run the script against stubs and assert what it does; a unit-file check that stays is a whole-line check that names the line it guards. Oracles that passed on the wrong result are pinned: an empty row list, the error branch of a lint line, an unasserted result, a status that was either of two codes. Duplicate checks are dropped in favour of the stronger one, the inlined team-status stubs now use the shared `private/tests.d/lib/team-status-stub.py`, and a repeated failure name is unique. No `bin/`, `lib/` or host-script change. **Agents**: nothing. **Adopt**: nothing.
+
+### Private checks for the handoff, notify and run-scoped edges; notify-sweep reads `po -C <dir> stamp` (v0.272, 2026-12-22)
+Test-only checks in four private files (v0.219, v0.230, v0.242, v0.243) for the COMMIT/CLOSED handoff, `docs/items/..` specs, the stamp-refusal note and the 200-character `log_error` cut, plus one fix in the host's `notify-sweep`: its stamp-command pattern now accepts `po -C <dir>` and `--manifest <file>` before `stamp`, so a rc 6 note of that form is the v0.242 refusal, not FAILED. **Agents**: nothing. **Adopt**: nothing.
+
+### `po land` keeps its stamp across spec commits too (v0.276, 2026-12-21)
+New optional manifest key `[land] keep_prefixes`, a list of commit-subject prefixes (default none). When main gains commits during a land's stamp, one whose subject starts with a listed prefix counts as an admin commit for the v0.247 rule: it must still change no path the item changes and no path the gate reads, and the stderr line says `<n> admin or spec commit(s)`. `po_commit_class`, `po fresh`, `po kickoff` and a by-hand `po close` are unchanged. An empty list entry is a manifest error. `--dry-run` prints which prefixes count.
+**Adopt:** `[land] keep_prefixes = ["spec:"]` in a project whose PO commits specs on main while items stamp (the project's own spec prefix; each project adopts it by its PO's admin commit).
+
+### The test suite runs its private files in parallel (v0.271, 2026-12-19)
+Test-only: `tests/run.sh` starts the private test files (`private/tests.d/`) in the background once the open/close section has built its fixtures, `PO_TESTS_JOBS` (default 4) at a time, while the rest of the file runs; files tied by `# needs:` lines run in one subshell, in order. Each file's output and counts are kept and printed in file order where the files used to be sourced, so the run's lines, check names and counts are the same as before. A private file can say `# pool: first` (it runs before the others, which see its exports) or `# pool: after` (it is sourced after the pool ends, in its place, and sees every section of `tests/run.sh`). The full suite took about half the time on the same host. In a public snapshot (no `private/`) nothing changes. **Agents**: nothing. **Adopt**: nothing.
+
+### Close, land and prune no longer remove a worktree under a live stamp (v0.269, 2026-12-19)
+A `po stamp` that waits for the stamp lock now writes its progress file first (leg `queued`), so `po status` and every reader see it. `po close` (plan or `--commit`) refuses before it writes anything when a live stamp names the item: exit 1, `stopped: a stamp (pid N, leg L) is still running in <worktree>; wait for it or stop it, then close again`. `po land` keeps the worktree its close left when a stamp runs in it, and `po prune` lists it as kept (`a stamp is running (pid N)`). A progress file whose stamp is dead (SIGKILL) blocks nothing. **Agents**: wait for a running or queued stamp to end before closing. **Adopt**: nothing.
+
+### Flaky journal drain and hangs in the tests fixed (v0.264, 2026-12-19)
+Test-only: five journal tests join the reader thread instead of sleeping; holders and first `readline()` calls have time limits; `block()` in `tests/lib.sh` kills a block that outlives `BLOCK_LIMIT` (default 600 s) and reports it aborted; three wall-clock bounds became polls or looser limits. **Agents**: nothing. **Adopt**: nothing.
+
+### Test suite no longer depends on the host or the date (v0.263, 2026-12-19)
+Test-only: the suite passes with HOME holding no `agents/` directory and with the clock at 2027-01-01 (two rig limits aside). `limit_until` in the v0.166/v0.167 checks is built from now; the v0.222 check uses its fixture roster only; `systemd-analyze` is guarded in the v0.46 and v0.132 checks; the v0.121 check no longer reads the live backlog; the v0.133 check unsets the host-binary override variable and writes no `/tmp` file; the projects-feed fixture carries its own channel map. **Agents**: nothing. **Adopt**: nothing.
+
+### Four test checks that could not fail now can (v0.260, 2026-12-19)
+Test-only: the checks in the v0.81, v0.123, v0.124 and v0.144 test files now assert their positive control and are red on a broken copy. **Agents**: nothing. **Adopt**: nothing.
+
+### The stamp's diffstat line says when the tree is dirty (v0.268, 2026-12-18)
+
+`po stamp` on a dirty tree: the block's diffstat line ends `; uncommitted: <N> files` (N is the `dirty` figure of the first line), after the committed summary or `no changes`. It no longer says `no changes` alone about a tree with uncommitted changes. A clean tree's line is unchanged.
+
+**Agents**: none. **Adopt**: none.
+
+### The Team-redraw checks drive the real handler (v0.255, 2026-12-18)
+
+The dashboard's Team fetch handler moved from `Dashboard.on_team` to `dashboard_core.team_arrived` (`on_team` now only calls it), so the v0.209 checks in `tests/run.sh` run the real code instead of a copy; with `redraw_reports()` removed from it, three checks fail. The old copy-based checks were replaced.
+
+**Agents**: none. **Adopt**: none.
+
+### A stamp killed by a signal stops its legs (v0.254, 2026-12-18)
+
+`po stamp` now traps SIGTERM, SIGINT and SIGHUP while a leg runs: it stops the leg's scope (a process that ignores SIGTERM is killed after 2 s), removes its progress file, ends (so the stamp lock is freed), prints `po stamp: terminated by <signal>; leg <name> stopped` and exits 128 plus the signal (143, 130, 129). Before, the scope outlived the stamp and its children kept waiting on a display lock. A SIGKILL cannot be trapped: the next `po stamp` of the host stops every `po-stamp-<pid>-<n>` scope whose pid is gone, one line each (`po stamp: stopping <unit>: its stamp (pid <n>) is gone`), and leaves a live stamp's scope alone.
+
+**Agents**: none. **Adopt**: none.
+
+### run-scoped --log returns when its command does (v0.265, 2026-12-18)
+
+`run-scoped --log` now feeds the log through `tee` on a process substitution and stops the scope before waiting for `tee`, so a command that leaves a background child behind no longer holds the caller until the child exits (a `sleep 20` leftover: 20051 ms before, 48 ms after). The rc 76 / log_error path is unchanged.
+
+**Agents**: none. **Adopt**: none.
+
+### The public test suite starts to split into section files (v0.250, 2026-12-17)
+
+`tests/lib.sh` holds the harness (`ok`, `bad`, `block`, `expect`, the hermetic setup) and the fixture helpers more than one part of the suite uses. Five sections of `tests/run.sh` moved, with their names and checks unchanged, to `tests/test-land-kept.sh`, `tests/test-tiered-gate.sh`, `tests/test-status-stamp.sh`, and the two files that were already apart; each has a `# covers:` line and a `# needs: tests/lib.sh` line, and the runner's self-audit refuses a section file without them. `tests/run.sh --only` runs a section file only when it is named, needed by a named file, or selected by a changed path; the blocks left in `tests/run.sh` (the smoke set) always run, and a full run loads every file in the old order. `po.toml` lists `tests/` as a test directory. `PO_TESTS_OK_LOG=<file>` keeps the list of ok names with the file each came from.
+
+**Agents**: a new test of po-kit's own goes in the section file for what it checks when one exists; a file you add under `tests/` needs a `# covers:` line. **Adopt**: none.
+
+### Denylist check in the gate (v0.267, 2026-12-17)
+
+`private/export-public --denylist-only` greps the public paths for denylisted terms (exit 0 clean, 6 on a hit, 1 when private/denylist or private/public-files is missing or empty) and runs nothing else. The po-kit manifest gets a `denylist` leg that runs it, so a leak fails the item's stamp, not the export.
+
+**Agents**: none. **Adopt**: none.
+
+## Release 35 (2026-12-17): one stamp per host, a running stamp on the dashboard, and rigs that stop at their first error
+
+### Setup after install
+
+| # | Machine | Command | Who | Check |
+|---|---|---|---|---|
+| 1 | the dashboard host | run the host glue's `install` (v0.226-v0.253) | the host's operator | the unit files and scripts install without error |
+| 2 | the dashboard host | `systemctl --user enable --now stall-sweep.timer` (v0.226) | the host's operator | `systemctl --user is-active stall-sweep.timer` prints `active` |
+| 3 | the dashboard host | install `run-scoped` to the host bin directory (v0.233, v0.253) | the host's operator | `run-scoped --help` runs |
+
+**Agents:** start a stamp as `run-scoped ... -- po stamp`, never through `run-scoped` of a script that runs `po stamp` (v0.253); write rigs against `lib/po/rig.sh` and `rig_wait` (v0.228); pass `--spec` to `handoff` and keep specs in the repo (v0.230); `po status` shows a running stamp (v0.248). **Adopt:** optional `display = "none"` in `[gate]` for a gate that opens no window (v0.246), `[rig] silence` (v0.229), `[stamp] evidence` (v0.236); a projects-feed producer may copy `stamp` and `last_stamp` (v0.248). Setup: run the host glue's `install`.
+
+### One lock order for the stamp lock and the display lock (v0.253, 2026-12-17)
+
+- A display stamp queued behind a stamp whose windows waited for the display could stall both until their 3600 s limits: one held the display and waited for the stamp lock, the other held the stamp lock and waited for the display. Whoever needs both now takes the stamp lock first and the display second.
+- The host's `run-scoped` takes the stamp lock itself before the display lock for `po [-C <dir>] [--manifest <file>] stamp|land` of a repo that may use the display: the same path rule, `[stamp] lock_wait_secs`, holder line and `po stamp: queued behind ...` / `po stamp: lock busy for <n> s, giving up` messages as `po stamp`, then exports `PO_STAMP_LOCK_HELD=1`. While it waits it holds no display lock. A stamp it starts then shows no `queued <n>s` line; the run-scoped note's `waited` has the seconds. `[gate] display = "none"` (v0.246) and a window started through `run-scoped` inside a stamp are unchanged.
+- `run-scoped --log` no longer passes the display lock or the stamp lock to its log tee: a tee left over after its command was killed by pid kept the display locked for every later run.
+- `po stamp` with `PO_DISPLAY_LOCK_HELD` set (a display lock already held for it, e.g. `run-scoped` of a script that stamps) and the stamp lock busy no longer waits: it prints `po stamp: the display lock is held (PO_DISPLAY_LOCK_HELD=<display>) and the stamp lock is busy (<repo> <item>, pid <n>, running <m> s); giving up now, ...` and exits 75 with no gate file. With the stamp lock free it runs as before.
+- **Agents**: start a stamp as `run-scoped ... -- po stamp`, never through `run-scoped` of a script that runs `po stamp`; such a stamp now gives up at once (75) when another stamp holds the lock. Setup: install the host's `run-scoped` (private).
+
+### `po status` ignores a stamp progress file whose pid was reused (v0.251, 2026-12-17)
+
+- A stamp ended by SIGKILL leaves its progress file behind, and `po status` counted it as running whenever some process had that pid: once another process got the pid, the item showed a `stamp running:` line with growing times until that process ended. A progress file now counts only when the process it names started no later than the file's stamp start epoch plus 2 s; a later start is a reused pid, ignored like a dead one. The start is read from `/proc/<pid>/stat` (field 22, `starttime`) with `btime` from `/proc/stat` and `getconf CLK_TCK`; where it cannot be read (no `/proc`), a live pid counts as before.
+- `po stamp`, once it holds the stamp lock and before its first leg, removes its item's progress file when the file's process is dead or reused, or the file holds no progress line. A running stamp's file and every other item's file stay. `po status` still writes nothing.
+- `last_stamp.seconds` in `po status --json` is the `seconds` of the item's newest stamp event as `po events --json` prints it; a test now pins it. `po events` carries no `stamp` or `last_stamp` key: an event is written when a stamp ends, so a running stamp has none.
+- Known limits: a stamp already overwrote its item's progress file at its first leg, so the removal shows only for a stamp that ends before its first leg. A pid reused within about 2 to 4 s of the stamp's start is not detected (the 2 s of slack plus whole-second rounding). A forward clock step of more than 2 s during a stamp hides that stamp from `po status` until it ends.
+- **Agents**: none. **Adopt**: none. Setup: none.
+
+### `po status` and the dashboard show a running stamp (v0.248, 2026-12-16)
+
+- A slow gate used to be visible only after it ended. `po stamp` now writes the leg it is in to a progress file at each leg start (`<pid> <item> <leg> <leg start epoch> <stamp start epoch>`, in `po-stamp-progress/<item>` in the repository's common git directory; `prepare` and `count` name the `[stamp] prepare` lines and the test count run) and removes it when it ends by any path, a SIGTERM included. A file whose pid is dead is ignored.
+- `po status` prints, under the item whose stamp runs, `stamp running: leg <name> <m>m<s>s, total <m>m<s>s`, and for an item with a stamp event `last stamp: <total> (slowest leg <name> <m>m<s>s)`: the newest stamp of that item in the events log, pass or fail. An event without run seconds or leg seconds prints no line. `po status --json` carries `stamp: {leg, leg_seconds, total_seconds}` for the running item only and `last_stamp: {seconds, leg, leg_seconds}` where there is one.
+- The desktop dashboard's project screen shows the same two lines under an open item's title when the projects feed carries the item's `stamp` and `last_stamp` keys; a feed without them renders as before. The times change at the feed's refresh, there is no new timer.
+- The lock file and its format are unchanged.
+- **Agents**: before asking whether a gate hangs, run `po status` and read the `stamp running:` line. **Adopt**: a projects-feed producer copies `stamp` and `last_stamp` from `po status --json` into its feed items to get the dashboard lines. Setup: none.
+
+### A stamp of a repo that needs no display does not queue for the display lock (v0.246, 2026-12-15)
+
+- New optional `[gate] display = "none"` (the only value; any other is a manifest error, 2). `po stamp` ignores it. po-kit's own `po.toml` sets it.
+- The host's `run-scoped` takes no display lock for `po [-C <dir>] [--manifest <file>] stamp|land` in a repo with the key, and prints `run-scoped: gate needs no display; display lock not taken`. An unreadable manifest, no key, or any other command keeps the lock.
+- po-kit's dashboard UI smoke starts each window through `run-scoped` when one is on PATH, so each holds the display lock only while open. A repo whose tests open windows does the same.
+- **Agents**: none. **Adopt**: add `display = "none"` to `[gate]` if your gate opens no window. Setup: the host install script on the host.
+
+### `po land` keeps its stamp when only admin commits landed on main during the stamp (v0.247, 2026-12-16)
+
+- A land's stamp takes minutes, and an admin commit that landed on main meanwhile (an item opened, a status, a backlog row) used to end the land in `land: CLOSE FAILED (exit 5) REBASE REQUIRED ...`: the item was stamped once more for a commit that changed nothing the gate reads. `po land` now reads main again after its stamp. When every commit main gained is of class ADMIN (`[versioning] admin_prefix`), changes no path the item's commit changes and changes no path the gate reads, it rebases the stamped tip over them (the same code as its first rebase: a conflict is aborted, exit 5, the worktree back at the stamped tip), says on stderr `land: main advanced by <n> admin commit(s) during the stamp (<short hashes>); rebased <old tip> to <new tip>, stamp kept`, and closes. No second stamp runs.
+- A path the gate reads: the manifest file; with `[stamp.fast] ignore`, every path outside its entries; without that key, `po.toml` and anything under `lib/`, `bin/`, `tests/` or `private/`, and the `[stamp] test_files`.
+- The stamp file still names the tip before the rebase. `po close` takes it from `po land` only and checks for itself (the helper both share, `po_fresh_stamp_carried` in `lib/po/fresh.sh`): the rebased tip carries the same change as the stamped commit (the same `git patch-id --stable` over their own bases, and every path of the change byte for byte equal in both), and every commit between the two bases passes the rule. The close body names the stamped commit on its `Stamp:` line and adds `Stamp kept: stamp names <old>, rebased onto admin commits to <new>`. `po land`'s pre-flight accepts such a stamp too.
+- Any other advance (an item commit, a commit of no class, an admin commit that changes a path of the item or a path the gate reads) ends as before, with one more line on stderr naming the commit that breaks the rule. main is read once more right before the close: moved again, the land stops with `land: REFUSED main moved twice during the stamp; run po land again`, exit 6, nothing closed, the branch at its rebased tip. `po land --dry-run` prints the rule under step 9: `main advance during the stamp: admin-only advances keep the stamp`. A by-hand `po close` is unchanged: it refuses a branch behind main, by an admin commit too.
+- **Agents**: after `CLOSE FAILED (exit 5) REBASE REQUIRED` or `REFUSED main moved twice during the stamp`, run `po land` again; nothing else changes. **Adopt**: a project whose gate reads sources outside `lib/`, `bin/`, `tests/` and `private/` sets `[stamp.fast] ignore` (the paths no test reads) before it relies on a kept stamp; without it an admin commit that changes such a source keeps the stamp. Setup: none.
+
+### `po land`'s PUSH FAILED line names the cause (v0.245, 2026-12-15)
+
+- A failed `[land] push` command no longer prints only `land: PUSH FAILED (exit N)`. The stdout line is now `land: PUSH FAILED (exit N) push: <the command> output: <l1> / <l2> / ...`: the command as it ran and the last 5 non-empty lines of its output (stdout and stderr), oldest first, or `output: (none)`. Each line and the command are cut at 200 characters and the whole line at 900 (a cut ends in `...`); control characters become spaces; the user and password of a URL are shown as `***` (`https://***@host`) and the text goes through the same redaction as a stamp's tail. The command's output is kept in a temporary file under `$TMPDIR` while it runs (removed on every path) and shown in full on stderr when the command ends, no longer live. Exit 7, the standing close and the `land: OK ... push ok` line are unchanged.
+- **Agents**: a `PUSH FAILED` line now says why; read it before asking for the log. **Adopt**: none. Setup: none.
+
+### Test fixtures do not collide on branch names (v0.244, 2026-12-15)
+`sd_item` is idempotent, `make_repo` lists the statuses its fixture holds and which checks rely on them, and a named check fails when they change. The upper-case id check no longer depends on the fixture sha, and a failing stamp helper leaves no gate file behind. Tests only.
+**Agents**: nothing changes. **Adopt**: nothing.
+
+### `notify-sweep` does not post a refused `po stamp` as a failure (v0.242, 2026-12-15)
+
+- A `run-scoped --notify` note for a `po stamp` run that exited 6 (the v0.241 refusal: the item was landed or removed) is no longer a failed run: no `FAILED` post in the item's thread and no mention of the watcher. The owner still gets the DM wake, its first sentence ending `(refused: the item was landed or removed; not a gate failure)`. Any other command with rc 6, and any other rc, is unchanged.
+- **Agents**: none. **Adopt**: none. Setup: the host install script on the host.
+
+### `po stamp` refuses when its item was landed under it (v0.241, 2026-12-15)
+
+- After taking the lock and before its first leg, `po stamp` checks that its worktree directory still exists and that the item is still DOING on main. If not it prints `po stamp: <item> was landed or removed while this stamp waited (worktree gone|status DONE); nothing to stamp`, writes no gate file, releases the lock and exits 6. The same check runs before the lock, and a stamp started from a removed directory (or `-C` a gone path) prints `po: <dir> no longer exists (the item may have been landed); nothing to stamp` and exits 6, not 2. A stamp on a live DOING item is unchanged.
+- **Agents**: exit 6 from `po stamp` is a refusal, not a gate failure: the item was landed; do not rerun. **Adopt**: none. Setup: none.
+
+### `po stamp` runs where its lock path cannot be written (v0.240, 2026-12-15)
+
+- The default stamp lock is `$PO_STAMP_LOCK`, else `$XDG_RUNTIME_DIR/po-stamp.lock` only when that directory is writable, else `${TMPDIR:-/tmp}/po-stamp.lock`. A lock file that cannot be opened prints `po stamp: cannot open the stamp lock <path>; stamps are not serialised` to stderr and the stamp goes on without it (it no longer exits 2). `/tmp` may be private to a sandbox: on a shared host set `PO_STAMP_LOCK` to a path every runner can write.
+- **Agents**: none. **Adopt**: none. Setup: none.
+
+### `po stamp` runs one per host at a time (v0.239, 2026-12-14)
+
+- `po stamp` takes an exclusive `flock` on `${PO_STAMP_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/po-stamp.lock}` before its first leg and keeps it until it ends, by any path. A second stamp prints `po stamp: queued behind <repo> <item> (pid <n>, running <m> s)` and waits; its legs are timed from when it got the lock and its block gains `queued <n>s` only when it waited. New optional `[stamp] lock_wait_secs` (default 3600): after it the stamp exits 75 with `po stamp: lock busy for <n> s, giving up` and no gate file. `PO_STAMP_LOCK_HELD=1` skips the lock.
+- **Agents**: never start two stamps by hand to save time; a queued stamp is working, not stuck. Exit 75 means rerun. **Adopt**: none. Setup: none.
+
+### A stamp copies a rig's verdict and checks it names HEAD (v0.236, 2026-12-08)
+
+- New optional key `[stamp] evidence = ["<path>", ...]` (a one-line array; relative paths inside the worktree, no `..`, no absolute path; a bad value is refused at manifest load). After the gate, where `--bin` is hashed, `po stamp` reads each file's first line (at most 200 characters, redacted): it must hold `commit <id>`, `<id>` a lower-case hex prefix of at least 7 characters of HEAD, not `none`, ending in `-dirty` exactly when the stamp's `dirty` is above 0. A missing or empty file, no token, another commit or a wrong `-dirty` exits 4 with no `gate-<n>.txt`, naming the path, the id found and the id expected. Each line is copied into the block as `evidence <path>: <first line>` after the `bin sha256` line. `po close`, `po report` and `po events` read the block's first two lines as before. Without the key the block is byte-identical.
+- **Agents**: when the manifest names evidence files, rerun the rig at the current HEAD before `po stamp`. **Adopt**: optional `[stamp] evidence = ["rig-out/verdict.txt"]`. Setup: none.
+
+### The heartbeat reads TODO items from spec headings (v0.235, 2026-12-08)
+
+- Host glue only. The PO pending script `po_rows()` (the fallback for a repo whose backlog table lists no DOING or TODO row) keeps the DOING rows from `po status` and adds an owner-empty TODO row for each `## vX — … — TODO` heading of the specs_dir files not already listed; with `po status` unreadable the heading rows are still returned. `dante-pending` gets it through `pp.po_rows` (DRY, QUEUE and STALLED no longer see 0 TODO for such a repo). Table repos unchanged.
+- **Agents**: none. **Adopt**: none. Setup: the host install script, then the PO pending script with `--all`.
+
+### run-scoped tees the run's output into --log (v0.233, 2026-12-08)
+
+- Host glue only. With `--log <file>`, `run-scoped` empties the file, runs the command with stderr merged into stdout, tees it into the file and to its own stdout, and exits with the command's own exit code (PIPESTATUS), so the wake note's `failed` and last lines have something to read. A command that already redirects into the same log is not teed (no duplicate lines). Without `--log` nothing changes.
+- **Agents**: none. **Adopt**: none. Setup: install `run-scoped` to the host bin directory.
+
+### A release the owner asks for is dispatched first (v0.231, 2026-12-06)
+
+- Host glue only. A ready-list line with `"priority": "release"` is dispatched before every other line (a stable sort: plain lines keep file order; a later plain line for the same item removes the priority). A release the owner asked for that no item founds is listed as pending in the PO pending script and `dante-pending`; a release counts as founded when a tag, another item's ready line, a backlog row or a spec heading names it. Also fixed: `ready_copy()` overwrote its `drop` parameter, so a release item naming two free agents was planned twice.
+- **Agents**: none. **Adopt**: none. Setup: run the host glue's `install`.
+
+### A dry backlog wakes the spec PO (v0.232, 2026-12-06)
+
+- Host glue only. `dante-pending` raises `dry:<project>` at every tick while the spec PO is idle and the project has fewer than 5 ready items (TODO items with a ready line; parked lines do not count; 0 TODO raises). The wake names the project, the count and the target, and says to write the next specs and ready lines or ask for scope. The threshold is read from `the host agents directory` (default 5). QUEUE keeps working and, when both hold, one wake carries both facts.
+- **Agents**: dante: a `dry:` wake means write specs and ready lines now. **Adopt**: none. Setup: run the host glue's `install`.
+
+### A long test prints a progress line every 60 s (v0.229, 2026-12-06)
+
+- `lib/po/rig.sh` gains `rig_progress <msg>` (a timestamped line) and `rig_silence_limit`, which reads `[rig] silence` from `po.toml` (default 400 s) and refuses a value under 120 s, twice the progress interval. `rig_wait` now prints a progress line at least every 60 s, so a long wait and a project's silence watchdog never disagree. A project's own watchdog reads the limit from `rig_silence_limit`; no existing rig is rewritten here.
+- **Agents**: a rig's wait loops go through `rig_wait` (progress is automatic). **Adopt**: optional `[rig] silence = <seconds>` in `po.toml`. Setup: none.
+
+### A spec outside the repo is refused (v0.230, 2026-12-06)
+
+- Host glue only. `handoff --spec PATH` refuses a PROMPT, TESTS? or FIX? (exit 1, one line, nothing posted) unless the spec is under the repo's `docs/items/` or is its `docs/BACKLOG.md`; auto-dispatch drops a ready line whose `spec` is elsewhere and tells dante once. A ready line without `spec` is not checked.
+- **Agents**: pass `--spec` to `handoff` for PROMPT, TESTS? and FIX?; keep specs in the repo. **Adopt**: none. Setup: run the host glue's `install`.
+
+### A test rig stops at its first error and prints it (v0.228, 2026-12-06)
+
+- New `lib/po/rig.sh`, sourced by a test rig (bin/po does not source it). `rig_wait <pid|cmd> <timeout>` returns the moment the watched process exits non-zero, printing its last output lines, and returns 124 only when the timeout truly passes; `rig_fail <msg>` prints the error to stderr, kills the rig's child processes and exits 1. A plain error now ends a rig at once instead of looking like a hang. AGENTS.md step 2c says a rig sources it and routes every wait through it. No project's existing rig is rewritten here.
+- **Agents**: write rigs against `lib/po/rig.sh`; every wait goes through `rig_wait`. **Adopt**: none. Setup: none.
+
+### A failed run always reaches its owner; a stalled owner is re-woken (v0.226, 2026-12-02)
+
+- Host glue only. A failed `run-scoped --notify ... --log L` run (rc != 0, or a watchdog kill: exit 124 adds `kill: timeout`) now records `failed`, `failed_total` and `last`; `notify-sweep` posts it in its thread with the failing lines and the last log line, mentioning the owner and allen (failures only, never a clean run). The "until v0.226" stopgap is gone; v0.144's no-post rule now covers clean runs only. New `stall-sweep` (timer, every 5 min): an owner with no reply to a handoff or FAILED post for 1 h is re-woken in the thread with the post pasted; at 2 h a post for the owner mentions allen. Each step fires once; a reply, a CLOSED post or the item going DONE clears it.
+- **Agents**: none. **Adopt**: none. Setup: run the host glue's `install`, then enable the `stall-sweep.timer` user unit.
+
 ## Release 34 (2026-11-20): the heartbeat sends a finding once, and the host glue catches up
 
 ### Setup after install

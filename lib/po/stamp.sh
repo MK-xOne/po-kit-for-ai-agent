@@ -319,6 +319,44 @@ po_stamp_left() {
 	po_stamp_fail "$PO_RUN_LEFT process(es) left behind by $1: $PO_RUN_LEFT_COMM"
 }
 
+# po_stamp_on_signal <name> <status>: the HUP, INT and TERM traps of a leg's run (v0.254).
+# Stops the leg's scope (po_stamp_sweep, which kills what ignores SIGTERM), ends the
+# reader, removes the run's temporary files, says which leg was stopped and exits with
+# <status>, 128 plus the signal; the EXIT trap removes the progress file and the stamp
+# lock ends with this process. A SIGKILL cannot be trapped: po_stamp_sweep_dead, run by
+# the next stamp, stops what such a stamp left.
+PO_STAMP_UNIT='' PO_STAMP_RUN_TMP='' PO_STAMP_READER='' PO_STAMP_LEG=''
+po_stamp_on_signal() {
+	set +e
+	trap - HUP INT TERM
+	[[ -z $PO_STAMP_UNIT ]] || po_stamp_sweep "$PO_STAMP_UNIT"
+	[[ -z $PO_STAMP_READER ]] || kill "$PO_STAMP_READER" 2>/dev/null
+	[[ -z $PO_STAMP_RUN_TMP ]] || rm -rf -- "$PO_STAMP_RUN_TMP"
+	po_stamp_cleanup
+	if [[ -n $PO_STAMP_UNIT ]]; then
+		printf 'po stamp: terminated by %s; leg %s stopped\n' "$1" "${PO_STAMP_LEG:--}" >&2
+	else
+		printf 'po stamp: terminated by %s\n' "$1" >&2
+	fi
+	exit "$2"
+}
+
+# po_stamp_sweep_dead: stop the po-stamp-<pid>-<n> scopes whose stamp (pid) is gone,
+# one line each; a SIGKILLed stamp leaves its leg's scope behind. A scope whose pid is
+# alive, and the probe scope, are left alone. Quiet where there is no user manager.
+po_stamp_sweep_dead() {
+	local unit pid
+	command -v systemctl >/dev/null 2>&1 || return 0
+	while read -r unit; do
+		[[ $unit =~ ^po-stamp-([0-9]+)-[0-9]+\.scope$ ]] || continue
+		pid=${BASH_REMATCH[1]}
+		[[ ! -e /proc/$pid ]] || continue
+		printf 'po stamp: stopping %s: its stamp (pid %s) is gone\n' "$unit" "$pid" >&2
+		po_stamp_sweep "${unit%.scope}"
+	done < <(systemctl --user list-units --all --plain --no-legend --state=active 'po-stamp-*' 2>/dev/null | awk '{print $1}')
+	return 0
+}
+
 # po_stamp_run <dir> <command> [<capture file> <label>]: run <command> with
 # sh in <dir>, its output going to stderr as it happens, and, given a capture
 # file, to that file too, recorded with <label> in the run's list. Sets
@@ -348,11 +386,20 @@ po_stamp_run() {
 	fi
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/po-run.XXXXXX") || po_die "could not make a temporary directory"
 	mkfifo "$tmp/pipe" || po_die "could not make a pipe in $tmp"
+	# v0.254: SIGTERM, SIGINT and SIGHUP stop the scope and end the stamp. The reader below
+	# runs in the background and this shell waits for it, which a trap interrupts at once
+	# (a trap waits for a foreground command to end).
+	PO_STAMP_UNIT=$unit PO_STAMP_RUN_TMP=$tmp
+	trap 'po_stamp_on_signal HUP 129' HUP
+	trap 'po_stamp_on_signal INT 130' INT
+	trap 'po_stamp_on_signal TERM 143' TERM
 	# The command runs in the background with its output on a fifo; its
 	# status lands in $tmp/code. Command substitution does not inherit
 	# errexit. Lines are copied to stderr through the inherited descriptor:
 	# reopening it (tee /dev/stderr) would truncate a log file stderr points at.
-	out=$(
+	(
+		set +e # as in the command substitution this was: no errexit inside
+		exec 8>&-
 		{
 			(cd "$1" && exec "${runner[@]}") </dev/null >"$tmp/pipe" 2>&1
 			echo $? >"$tmp/code"
@@ -396,8 +443,14 @@ po_stamp_run() {
 		wait "$cmdpid" 2>/dev/null
 		code=$(<"$tmp/code") 2>/dev/null
 		printf 'po-stamp-exit %s\n' "${code:-1}"
-	)
+	) >"$tmp/out" &
+	PO_STAMP_READER=$!
+	wait "$PO_STAMP_READER" 2>/dev/null || true
+	PO_STAMP_READER=''
+	out=$(<"$tmp/out")
+	trap - HUP INT TERM
 	rm -rf -- "$tmp"
+	PO_STAMP_RUN_TMP=''
 	PO_RUN_CODE=${out##*po-stamp-exit }
 	PO_RUN_RESULTS=${out%po-stamp-exit *}
 	PO_RUN_RESULTS=${PO_RUN_RESULTS%$'\n'}
@@ -415,6 +468,7 @@ po_stamp_run() {
 	fi
 	PO_RUN_LEFT=0 PO_RUN_LEFT_COMM=''
 	[[ -z $unit ]] || po_stamp_sweep "$unit"
+	PO_STAMP_UNIT=''
 	if [[ $cap != /dev/null ]]; then
 		printf '%s %s %s\n' "$3" "$PO_RUN_CODE" "$4" >>"$PO_STAMP_TMP/ran"
 	fi
@@ -698,7 +752,232 @@ po_stamp_full_count() {
 	grep -F '"kind":"stamp",' -- "$file" 2>/dev/null |
 		grep -F "\"project\":$(po_json_str "$(basename -- "${PO_MAIN_WT:-$PWD}")")," |
 		grep -F ',"result":"pass","agent":' | grep -vF ',"tier":"fast"' | tail -n 1 |
-		sed -nE 's/.*[0-9],"tests":([0-9]+)[,}].*/\1/p'
+		sed -nE 's/.*[0-9],"tests":([0-9]+)[,}].*/\1/p' || true
+}
+
+# po_stamp_lock: one stamp per host and user runs its gate at a time. Takes an
+# exclusive flock on $PO_STAMP_LOCK (default $XDG_RUNTIME_DIR/po-stamp.lock when
+# that directory is writable, else ${TMPDIR:-/tmp}/po-stamp.lock; a lock that
+# cannot be opened warns and the stamp goes on unserialised) on descriptor 8, which the legs do not inherit (po_stamp_run
+# closes it in the leg), so the lock ends with this process by any path, a SIGKILL
+# included. The holder writes "<pid> <repo> <item> <start epoch>" into the
+# file. A stamp that cannot take it at once says who it queues behind, then
+# waits up to [stamp] lock_wait_secs (default 3600) and gives up with exit 75.
+# PO_STAMP_LOCK_HELD=1 skips it; it is set for the legs, so a stamp run inside a
+# gate does not wait on its own holder. PO_STAMP_QUEUED: seconds spent waiting.
+# One lock order (v0.253): the stamp lock before a display lock. A stamp that
+# finds PO_DISPLAY_LOCK_HELD set (a display lock held for it, by a runner that
+# took it first) and this lock busy does not wait, which could deadlock with a
+# holder whose windows wait for that display: it gives up at once with exit 75.
+PO_STAMP_QUEUED=0
+po_stamp_lock() {
+	[[ ${PO_STAMP_LOCK_HELD:-} == 1 ]] && return 0
+	if ! command -v flock >/dev/null 2>&1; then
+		printf 'po stamp: flock not found; stamps are not serialised\n' >&2
+		return 0
+	fi
+	local lock=${PO_STAMP_LOCK:-} wait=${PO_MANIFEST[stamp.lock_wait_secs]:-3600}
+	local t0 pid repo item start run me n=0
+	if [[ -z $lock ]]; then
+		if [[ -n ${XDG_RUNTIME_DIR:-} && -d $XDG_RUNTIME_DIR && -w $XDG_RUNTIME_DIR ]]; then
+			lock=$XDG_RUNTIME_DIR/po-stamp.lock
+		else
+			lock=${TMPDIR:-/tmp}/po-stamp.lock
+		fi
+	fi
+	if ! { exec 8>>"$lock"; } 2>/dev/null; then
+		printf 'po stamp: cannot open the stamp lock %s; stamps are not serialised\n' "$lock" >&2
+		return 0
+	fi
+	t0=$(date +%s)
+	# Made before the lock is taken, so the holder's line follows the lock at once even on a loaded host.
+	me=$(basename -- "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
+	if ! flock -n 8; then
+		read -r pid repo item start <"$lock" 2>/dev/null || true
+		# The holder writes its line just after taking the lock.
+		while [[ -z ${pid:-} ]] && ((n++ < 10)); do
+			sleep 0.1
+			read -r pid repo item start <"$lock" 2>/dev/null || true
+		done
+		if [[ ${start:-} =~ ^[0-9]+$ ]]; then run=$((t0 - start)); else run=0; fi
+		if [[ -n ${PO_DISPLAY_LOCK_HELD:-} ]]; then
+			printf 'po stamp: the display lock is held (PO_DISPLAY_LOCK_HELD=%s) and the stamp lock is busy (%s %s, pid %s, running %s s); giving up now, since waiting with the display held can deadlock: take the stamp lock before the display\n' \
+				"$PO_DISPLAY_LOCK_HELD" "${repo:-?}" "${item:--}" "${pid:-?}" "$run" >&2
+			po_stamp_cleanup
+			exit 75
+		fi
+		printf 'po stamp: queued behind %s %s (pid %s, running %s s)\n' "${repo:-?}" "${item:--}" "${pid:-?}" "$run" >&2
+		if ! flock -w "$((10#$wait))" 8; then
+			printf 'po stamp: lock busy for %s s, giving up\n' "$(($(date +%s) - t0))" >&2
+			po_stamp_cleanup
+			exit 75
+		fi
+		PO_STAMP_QUEUED=$(($(date +%s) - t0))
+	fi
+	printf '%s %s %s %s\n' "$$" "$me" "$PO_STAMP_ITEM" "$(date +%s)" >"$lock"
+	export PO_STAMP_LOCK_HELD=1
+}
+
+# The progress file of the run in progress (v0.248): po_stamp_progress writes
+# "<pid> <item> <leg> <leg start epoch> <stamp start epoch>", one line, at the
+# start of each leg (prepare, the gate's legs, then count for test_count_cmd),
+# so `po status` can say which leg a running stamp is in and for how long. It
+# lives in po-stamp-progress/<item> in the common git dir, beside the events
+# log: every worktree of the repository reads the same file, and a reader in
+# another sandbox than the stamp's sees it, which a file beside the stamp lock
+# (a per-user runtime or temp dir) does not promise. A stamp on a branch that
+# names no item writes none. The EXIT trap removes it when this process ends
+# by any path, a failed leg and SIGTERM, SIGINT or SIGHUP included; a SIGKILL
+# leaves it. Readers ignore a file whose stamp no longer runs
+# (po_stamp_progress_live), and the item's next stamp removes it
+# (po_stamp_progress_sweep). PO_STAMP_PROGRESS is the file's path, - when there
+# is none to write.
+PO_STAMP_PROGRESS=''
+
+# po_stamp_progress_file <item> [<common git dir>]: the path, or false when
+# <item> cannot name a file (the - of a branch that is not an item's) or there
+# is no git dir. A reader of many items passes the directory it looked up once.
+po_stamp_progress_file() {
+	local dir=${2:-}
+	[[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+	[[ -n $dir ]] || dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+	printf '%s/po-stamp-progress/%s' "$dir" "$1"
+}
+
+# po_proc_start <pid>: PO_PROC_START is the epoch second the process started:
+# field 22 of /proc/<pid>/stat (starttime, clock ticks after boot) over
+# `getconf CLK_TCK`, plus btime, the boot's epoch second, from /proc/stat. False
+# when one of them cannot be read (no /proc, or the process is gone or hidden).
+PO_PROC_START='' PO_CLK_TCK=''
+po_proc_start() {
+	local stat key val btime=''
+	local -a f
+	{ stat=$(<"/proc/$1/stat"); } 2>/dev/null || return 1
+	# Field 2, the command name, may hold spaces and parentheses: the fields
+	# counted here start after its last ")", so starttime is the 20th.
+	read -r -a f <<<"${stat##*) }"
+	[[ ${f[19]:-} =~ ^[0-9]{1,18}$ ]] || return 1
+	while read -r key val; do
+		[[ $key != btime ]] || { btime=$val && break; }
+	done 2>/dev/null </proc/stat
+	[[ $btime =~ ^[0-9]{1,12}$ ]] || return 1
+	[[ -n $PO_CLK_TCK ]] || PO_CLK_TCK=$(getconf CLK_TCK 2>/dev/null) || PO_CLK_TCK=''
+	[[ $PO_CLK_TCK =~ ^[1-9][0-9]{0,5}$ ]] || PO_CLK_TCK=100
+	PO_PROC_START=$((10#$btime + 10#${f[19]} / PO_CLK_TCK))
+}
+
+# po_stamp_progress_live <pid> <stamp start epoch>: true while the stamp that
+# wrote a progress file still runs (v0.251): its pid is alive and that process
+# started no later than the stamp start, with 2 s of slack for the rounding of
+# the two clocks. A later start is another process that got a killed stamp's
+# pid. Where a live pid's start cannot be read, the pid alone decides.
+po_stamp_progress_live() {
+	kill -0 "$1" 2>/dev/null || [[ -d /proc/$1 ]] || return 1
+	po_proc_start "$1" || return 0
+	((PO_PROC_START <= 10#$2 + 2))
+}
+
+# po_stamp_progress_sweep: once this stamp holds the lock, remove the progress
+# file a killed stamp of the same item left (v0.251): one whose process is dead
+# or has a reused pid, or that holds no progress line. No other stamp of the
+# item runs while the lock is held; where stamps are not serialised, a live
+# stamp's file stays. Another item's file is never touched.
+po_stamp_progress_sweep() {
+	local file pid='' ss=''
+	file=$(po_stamp_progress_file "$PO_STAMP_ITEM") && [[ -f $file ]] || return 0
+	read -r pid _ _ _ ss _ <"$file" 2>/dev/null || true
+	[[ $pid =~ ^[1-9][0-9]{0,9}$ && $ss =~ ^[0-9]{1,12}$ ]] && po_stamp_progress_live "$pid" "$ss" && return 0
+	rm -f -- "$file" 2>/dev/null
+	return 0
+}
+
+# po_stamp_live_for <worktree-or-item>: true when a live stamp names the item
+# (v0.269): its progress file holds a pid that po_stamp_progress_live accepts.
+# The argument is a directory (the item comes from its branch) or the item's
+# version. Sets PO_LIVE_PID and PO_LIVE_LEG and prints "<pid> <leg>". A stale
+# file (a SIGKILLed stamp) is not live. A queued stamp counts: it writes its
+# file before it waits for the lock (leg queued).
+PO_LIVE_PID='' PO_LIVE_LEG=''
+po_stamp_live_for() {
+	local item=$1 br file pid='' it='' leg='' ss=''
+	PO_LIVE_PID='' PO_LIVE_LEG=''
+	if [[ -d $item ]]; then
+		br=$(git -C "$item" symbolic-ref -q --short HEAD 2>/dev/null) || return 1
+		item=$(po_unfill "$(po_get layout.branch)" "$br" 2>/dev/null) || return 1
+	fi
+	file=$(po_stamp_progress_file "$item") && [[ -r $file ]] || return 1
+	read -r pid it leg _ ss _ <"$file" 2>/dev/null || true
+	[[ $pid =~ ^[1-9][0-9]{0,9}$ && $it == "$item" && $leg =~ ^[A-Za-z0-9_.-]+$ && $ss =~ ^[0-9]{1,12}$ ]] || return 1
+	po_stamp_progress_live "$pid" "$ss" || return 1
+	PO_LIVE_PID=$pid PO_LIVE_LEG=$leg
+	printf '%s %s\n' "$pid" "$leg"
+}
+
+# po_stamp_live_refuse <worktree> <item>: exit 1 with one line when a live
+# stamp names the item (close, before it writes anything).
+po_stamp_live_refuse() {
+	po_stamp_live_for "$2" >/dev/null || return 0
+	printf 'stopped: a stamp (pid %s, leg %s) is still running in %s; wait for it or stop it, then close again\n' \
+		"$PO_LIVE_PID" "$PO_LIVE_LEG" "$(po_rel "$1")" >&2
+	exit 1
+}
+
+# po_stamp_progress <leg> [<leg start epoch>]: the run is in <leg> from now on.
+# Written whole, then renamed, so a reader never sees half a line. A file that
+# cannot be written is no reason to fail the stamp.
+po_stamp_progress() {
+	PO_STAMP_LEG=$1
+	if [[ -z $PO_STAMP_PROGRESS ]]; then
+		PO_STAMP_PROGRESS=$(po_stamp_progress_file "$PO_STAMP_ITEM") &&
+			mkdir -p -- "${PO_STAMP_PROGRESS%/*}" 2>/dev/null || PO_STAMP_PROGRESS=-
+		[[ $PO_STAMP_PROGRESS == - ]] || trap po_stamp_progress_end EXIT
+	fi
+	[[ $PO_STAMP_PROGRESS != - ]] || return 0
+	{
+		printf '%s %s %s %s %s\n' "$$" "$PO_STAMP_ITEM" "$1" "${2:-$(date +%s)}" "$PO_STAMP_START" >"$PO_STAMP_PROGRESS.$$" &&
+			mv -f -- "$PO_STAMP_PROGRESS.$$" "$PO_STAMP_PROGRESS"
+	} 2>/dev/null || rm -f -- "$PO_STAMP_PROGRESS.$$"
+	return 0
+}
+
+# po_stamp_progress_end: the EXIT trap. Removes the file this process wrote; a
+# file that names another pid is a later stamp's (two stamps of one item that
+# no lock serialised) and stays. A subshell (a leg) never removes it.
+po_stamp_progress_end() {
+	local pid=''
+	[[ $BASHPID == "$$" && -n $PO_STAMP_PROGRESS && $PO_STAMP_PROGRESS != - ]] || return 0
+	rm -f -- "$PO_STAMP_PROGRESS.$$"
+	read -r pid _ <"$PO_STAMP_PROGRESS" 2>/dev/null || true
+	[[ $pid != "$$" ]] || rm -f -- "$PO_STAMP_PROGRESS"
+	return 0
+}
+
+# po_stamp_landed <when>: refuse, exit 6, when the item this stamp is for was
+# landed or its worktree removed: a stamp that waited for the lock (or was
+# started late) finds `po land` already done. <when> is "while this stamp
+# waited" or "before this stamp started". Checks that the worktree directory
+# still exists and that the item is still DOING (or held, e.g. PAUSED) in the backlog on main; an
+# item the backlog does not name, or a backlog that cannot be read, is not a
+# reason to refuse. Prints one line, writes no gate file; the lock ends with
+# the process.
+po_stamp_landed() {
+	local what='' rec ver st seen=0 open=0 shown=''
+	if [[ ! -d $PO_INVOKE_WT ]]; then
+		what='worktree gone'
+	elif [[ $PO_STAMP_ITEM != - ]]; then
+		for rec in $(po_backlog_load >/dev/null 2>&1 && printf '%s\n' "${PO_ITEMS[@]}" | cut -f1,2 --output-delimiter=:); do
+			ver=${rec%%:*} st=${rec#*:}
+			[[ $ver == "$PO_STAMP_ITEM" ]] || continue
+			seen=1
+			[[ $st == "$PO_LIVE_STATUS" ]] || po_is_held "$st" && open=1
+			shown=$st
+		done
+		((seen == 0 || open == 1)) || what="status $shown"
+	fi
+	[[ -n $what ]] || return 0
+	po_stamp_cleanup
+	printf 'po stamp: %s was landed or removed %s (%s); nothing to stamp\n' "$PO_STAMP_ITEM" "$1" "$what" >&2
+	exit 6
 }
 
 po_cmd_stamp() {
@@ -800,6 +1079,15 @@ po_cmd_stamp() {
 	((${#prep[@]} == 0)) || PO_STAMP_NAMES=(prepare) off=1
 	PO_STAMP_NAMES+=("${names[@]}")
 	PO_STAMP_RES=() PO_STAMP_SECS=()
+	po_stamp_landed 'before this stamp started'
+	# Visible while it waits for the lock (v0.269); a live stamp of the item that
+	# already has a file keeps it.
+	[[ ${PO_STAMP_LOCK_HELD:-} == 1 ]] || po_stamp_live_for "$PO_STAMP_ITEM" >/dev/null 2>&1 ||
+		{ PO_STAMP_START=$(date +%s) && po_stamp_progress queued; }
+	po_stamp_lock
+	po_stamp_sweep_dead
+	po_stamp_progress_sweep
+	((PO_STAMP_QUEUED == 0)) || po_stamp_landed 'while this stamp waited'
 	PO_STAMP_START=$(date +%s)
 	for i in "${!PO_STAMP_NAMES[@]}"; do PO_STAMP_RES+=(skip) PO_STAMP_SECS+=(0); done
 	# Outside the worktree, so it is never part of the state stamped.
@@ -810,6 +1098,7 @@ po_cmd_stamp() {
 		PO_STAMP_RES[0]=fail
 		PO_STAMP_FAILING=0
 		leg_start=$(date +%s)
+		po_stamp_progress prepare "$leg_start"
 		for i in "${!prep[@]}"; do
 			printf 'po stamp: prepare: %s\n' "${prep[i]}" >&2
 			po_stamp_run "$wt" "${prep[i]}" "out-prep-$i" "prepare: ${prep[i]}"
@@ -825,6 +1114,10 @@ po_cmd_stamp() {
 	# Taken after prepare: the block and the unchanged-tree check name the
 	# tree the gate tests, and the fast tier selects from it.
 	dirty=$(po_stamp_porcelain "$wt" | grep -c '' || true)
+	# The diffstat is the committed HEAD's: on a dirty tree its line also
+	# counts the uncommitted files, so it never says "no changes" about a
+	# tree the first line calls dirty.
+	((dirty == 0)) || diffstat+="; uncommitted: $dirty files"
 	state=$(po_stamp_state "$wt")
 	local tier_line=''
 	if ((fast_leg >= 0)); then
@@ -841,6 +1134,7 @@ po_cmd_stamp() {
 	for i in "${!names[@]}"; do
 		printf 'po stamp: leg %s: %s\n' "${names[i]}" "${cmds[i]}" >&2
 		leg_start=$(date +%s)
+		po_stamp_progress "${names[i]}" "$leg_start"
 		po_stamp_run "$wt" "${cmds[i]}" "out-$((i + off))" "leg ${names[i]}: ${cmds[i]}"
 		PO_STAMP_SECS[i + off]=$(($(date +%s) - leg_start))
 		PO_STAMP_RES[i + off]=fail
@@ -880,6 +1174,7 @@ po_cmd_stamp() {
 			gate_sum=$test_sum gate_lines=$test_lines
 		fi
 		printf 'po stamp: test count: %s\n' "$count_cmd" >&2
+		po_stamp_progress count
 		po_stamp_run "$wt" "$count_run" out-count "test count: $count_cmd"
 		[[ $PO_RUN_CODE == 0 ]] || po_stamp_fail "test_count_cmd ($count_cmd) exited $PO_RUN_CODE"
 		((PO_RUN_ABORTED == 0)) ||
@@ -904,6 +1199,42 @@ po_cmd_stamp() {
 		sum=$(sha256sum -- "$bin") || po_stamp_fail "could not hash $bin"
 		po_under "$bin" "$wt" && shown=${bin#"${wt%/}/"}
 		bin_line=$(printf 'bin sha256 %s (%s)' "${sum%% *}" "$shown")
+	fi
+
+	# [stamp] evidence (v0.236): each named file's first line must name HEAD,
+	# read after the gate so a leg may write it. The line is copied into the block.
+	local -a ev_lines=()
+	if [[ -n ${PO_MANIFEST[stamp.evidence]:-} ]]; then
+		local ev_path ev_file ev_line ev_id ev_dirty want
+		want=${head:0:7}
+		while IFS= read -r ev_path; do
+			ev_file=$wt/$ev_path
+			[[ -f $ev_file && ! -L $ev_file ]] ||
+				po_stamp_fail "evidence file $ev_path is missing (or not a regular file); expected commit $want"
+			po_under "$(realpath -- "$ev_file")" "$(realpath -- "$wt")" ||
+				po_stamp_fail "evidence file $ev_path is outside the worktree"
+			ev_line=$(head -n 1 -- "$ev_file" | head -c 200 | po_redact) || ev_line=''
+			if [[ $ev_line =~ (^|[^[:alnum:]_])commit[[:space:]]+([^[:space:]]+) ]]; then
+				ev_id=${BASH_REMATCH[2]} ev_dirty=0
+				if [[ $ev_id == *-dirty ]]; then
+					ev_id=${ev_id%-dirty} ev_dirty=1
+				fi
+			else
+				po_stamp_fail "evidence file $ev_path: its first line has no 'commit <id>' token; expected commit $want"
+			fi
+			[[ $ev_id != none ]] ||
+				po_stamp_fail "evidence file $ev_path names commit none; expected commit $want"
+			[[ $ev_id =~ ^[0-9a-f]{7,}$ ]] ||
+				po_stamp_fail "evidence file $ev_path names commit '$ev_id', not a lower-case hex id of at least 7 characters; expected commit $want"
+			[[ $head == "$ev_id"* ]] ||
+				po_stamp_fail "evidence file $ev_path names commit $ev_id; expected commit $want"
+			if ((dirty > 0)); then
+				((ev_dirty)) || po_stamp_fail "evidence file $ev_path names commit $ev_id without -dirty; the worktree is dirty (expected commit $want-dirty)"
+			else
+				((!ev_dirty)) || po_stamp_fail "evidence file $ev_path names commit $ev_id-dirty; the worktree is clean (expected commit $want)"
+			fi
+			ev_lines+=("evidence $ev_path: $ev_line")
+		done <<<"${PO_MANIFEST[stamp.evidence]}"
 	fi
 
 	# The run's time, taken once: the block's line and the event carry the
@@ -940,9 +1271,11 @@ po_cmd_stamp() {
 		printf 'diffstat vs merge-base(%s): %s\n' "$main" "$diffstat"
 		[[ -z $tcount ]] || printf '%s\n' "$tcount"
 		[[ -z $tier_line ]] || printf '%s\n' "$tier_line"
+		((PO_STAMP_QUEUED == 0)) || printf 'queued %ss\n' "$PO_STAMP_QUEUED"
 		[[ -z $over ]] || printf '%s\n' "$over"
 		for line in "${prep[@]}"; do printf 'prepare ran: %s\n' "$line"; done
 		[[ -z $bin_line ]] || printf '%s\n' "$bin_line"
+		for line in "${ev_lines[@]}"; do printf '%s\n' "$line"; done
 	)
 
 	# The next number: one past the highest stamp file already there.

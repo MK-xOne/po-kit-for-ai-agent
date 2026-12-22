@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # po-kit self-tests: small throwaway repositories under a temp dir.
-# covers: bin/ lib/ examples/ po.toml README.md AGENTS.md
+# covers: bin/ lib/ examples/ tests/lib.sh tests/fixtures/ po.toml README.md AGENTS.md
 # shellcheck disable=SC2015 # ok/bad always return 0, so "A && ok || bad" is a true if/else here
 # shellcheck disable=SC2034 # RUN_DONE is read by the EXIT trap
 # Usage: tests/run.sh [--only <test file>...]    (exit 0 when every case passes)
 #
 # --only is the fast tier's (po stamp --tier fast, [stamp.fast] in po.toml): it
 # names the test files the stamp selected, repo-relative. This file's own blocks
-# (the public part) run in any case; of private/tests.d/ only the files named
-# run, with the files their "# needs:" lines name (fixtures they reuse), in the
-# usual order.
+# (the smoke set) run in any case; of the section files (tests/test-*.sh) and of
+# private/tests.d/ only the files named run, with the files their "# needs:"
+# lines name (fixtures they reuse), in the usual order. The harness and the
+# fixture helpers are in tests/lib.sh, sourced first.
 #
 # A runner with no `set -e` hides a block that dies. So: a multi-check block
 # (a python heredoc or a shell function that prints several verdicts) runs
@@ -29,104 +30,21 @@ if (($# > 0)); then
 	shift
 	ONLY=("$@")
 fi
-# Hermetic: no inherited GIT_* variable (an exported GIT_DIR — a git hook
-# sets one — would point every `git -C <fixture>` below at that repository,
-# making fixture branches and commits there), and no user or system git
-# config (signing, hooks, default branch).
-for v in $(compgen -e | grep '^GIT_'); do unset "$v"; done
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-
-PO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)/bin/po"
-TMP=$(mktemp -d)
-RUN_DONE=0
-trap 'rc=$?; rm -rf "$TMP"; if ((RUN_DONE == 0)); then printf "RUN-ABORTED\n"; exit "$((rc == 0 ? 1 : rc))"; fi' EXIT
-export PROJECTS_FEED_CACHE_DIR="$TMP/pf-cache" # projects-feed state never lands in a real cache dir
-export SNAPSHOT_DIR="$TMP/status-snap" SNAPSHOT_TTL=0 # v0.151: the producers never read a real snapshot, and none is reused unless a test sets a TTL
-pass=0 fail=0 nblocks=0
-
-ok() {
-	pass=$((pass + 1))
-	printf 'ok   %s\n' "$1"
-}
-bad() {
-	fail=$((fail + 1))
-	printf 'FAIL %s\n' "$1"
-	[[ -n ${2:-} ]] && printf '%s\n' "$2" | sed 's/^/     /'
-}
-
-# block <name> <cmd...>: run a multi-check block, feeding its verdict lines to
-# ok/bad; a non-zero exit or a last line other than "BLOCK-END <name>" is bad.
-block() {
-	local name=$1 out code status label detail
-	shift
-	nblocks=$((nblocks + 1))
-	out=$("$@" 2>&1)
-	code=$?
-	while IFS=$'\t' read -r status label detail; do
-		case $status in
-		ok) ok "$label" ;;
-		FAIL) bad "$label" "$detail" ;;
-		esac
-	done <<<"$out"
-	if ((code != 0)); then
-		bad "$name aborted (exit $code)" "$(tail -n 5 <<<"$out")"
-	elif [[ ${out##*$'\n'} != "BLOCK-END $name" ]]; then
-		bad "$name aborted (no BLOCK-END marker)" "$(tail -n 5 <<<"$out")"
-	fi
-}
-
-# expect <name> <exit> <stdout+stderr pattern> -- <po args...>
-expect() {
-	local name=$1 want=$2 pattern=$3 out code
-	shift 4
-	out=$("$PO" "$@" 2>&1)
-	code=$?
-	if [[ $code == "$want" ]] && grep -qE -- "$pattern" <<<"$out"; then
-		ok "$name"
-	else
-		bad "$name (exit $code, want $want; pattern '$pattern')" "$out"
-	fi
-}
-
-GOOD_MANIFEST='[versioning]
-tag = "v{version}"   # comment after a string
-
-[layout]
-backlog = "docs/BACKLOG.md"
-specs_dir = "docs/backlog"
-worktrees = ".wt"
-branch = "item-v{version}"
-'
-
-# A repo with a backlog table and spec headings, on main.
-make_repo() {
-	local dir=$1
-	git init -q -b main "$dir"
-	git -C "$dir" config user.name t
-	git -C "$dir" config user.email t@example.invalid
-	mkdir -p "$dir/docs/backlog"
-	cat >"$dir/docs/BACKLOG.md" <<'EOF'
-# Backlog
-
-| Item | Title | Status | Spec |
-|---|---|---|---|
-| v1.0.1 | First | DONE | backlog/v1.md |
-| v1.0.2 | Second | DONE | backlog/v1.md |
-EOF
-	cat >"$dir/docs/backlog/v1.md" <<'EOF'
-## v1.0.1 — First — DONE
-## v1.0.2 — Second — DONE (investigation — see notes)
-## v1.0.3 — Third — DOING
-## v1.0.4 — Fourth — PAUSED
-EOF
-	printf '%s' "$GOOD_MANIFEST" >"$dir/po.toml"
-	git -C "$dir" add -A
-	git -C "$dir" commit -qm init
-	git -C "$dir" tag v1.0.2
-}
-
+TESTS_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+PO="$(cd "$TESTS_DIR/.." && pwd)/bin/po"
+KITROOT=$(dirname "$(dirname "$PO")")
+# shellcheck source=tests/lib.sh
+source "$TESTS_DIR/lib.sh"
+# expect <name>: the helpers up to here (ok, bad, block, expect, make_repo) are in tests/lib.sh.
+_want=''
+((ONLY_SET == 0)) || _want=$(only_wanted "${ONLY[@]}")
 R=$TMP/repo
 make_repo "$R"
+# v0.244: the statuses make_repo wrote, read from the spec headings it built.
+fx_want='v1.0.1 DONE, v1.0.2 DONE, v1.0.3 DOING, v1.0.4 PAUSED'
+fx_got=$(sed -nE 's/^## (v[0-9.]+) — .* — ([A-Z]+)( .*)?$/\1 \2/p' "$R/docs/backlog/v1.md" | paste -sd, | sed 's/,/, /g')
+[[ $fx_got == "$fx_want" ]] && ok "fixture: make_repo holds v1.0.1 DONE, v1.0.2 DONE, v1.0.3 DOING, v1.0.4 PAUSED" ||
+	bad "fixture: make_repo holds v1.0.1 DONE, v1.0.2 DONE, v1.0.3 DOING, v1.0.4 PAUSED" "make_repo's statuses changed; see the comment above it"$'\n'"got: $fx_got"
 
 # ---- manifest: fail loud --------------------------------------------------
 m() { printf '%s' "$1" >"$TMP/m.toml"; }
@@ -394,35 +312,8 @@ printf 'a\nb\n' >"$W/new.txt"
 git -C "$W" add new.txt && git -C "$W" commit -qm "v1.0.3: Third"
 git -C "$S" commit -q --allow-empty -m "main moves on"
 
-# stamp_manifest <leg>...: the good manifest plus a gate, each leg as
-# "name=command"; COUNT_CMD overrides the test count command, PREPARE is
-# the raw value of [stamp] prepare, TEST_FILES and TEST_DEF those of
-# [stamp] test_files and test_def.
-stamp_manifest() {
-	local leg
-	{
-		printf '%s' "$GOOD_MANIFEST"
-		[[ -z ${PREPARE:-}${SLOW_AFTER:-}${TEST_FILES:-}${TEST_DEF:-} ]] || printf '[stamp]\n'
-		[[ -z ${PREPARE:-} ]] || printf 'prepare = %s\n' "$PREPARE"
-		[[ -z ${SLOW_AFTER:-} ]] || printf 'slow_after = %s\n' "$SLOW_AFTER"
-		[[ -z ${TEST_FILES:-} ]] || printf 'test_files = %s\n' "$TEST_FILES"
-		[[ -z ${TEST_DEF:-} ]] || printf 'test_def = %s\n' "$TEST_DEF"
-		printf '[gate]\ntest_count_cmd = "%s"\n' "${COUNT_CMD:-sh ./fake-test.sh 2>&1}"
-		[[ -z ${SENTINEL:-} ]] || printf 'run_sentinel = "required"\n'
-		[[ -z ${TEST_FORMAT:-} ]] || printf 'test_format = "%s"\n' "$TEST_FORMAT"
-		[[ -z ${DRAIN:-} ]] || printf 'drain_secs = %s\n' "$DRAIN"
-		[[ -z ${SCOPE:-} ]] || printf 'scope = %s\n' "$SCOPE"
-		printf '[gate.legs]\n'
-		for leg; do printf '%s = "%s"\n' "${leg%%=*}" "${leg#*=}"; done
-	} >"$TMP/s.toml"
-}
 STD_LEGS=(check=true "test=sh ./fake-test.sh" clippy=true fmt=true)
 stamp_manifest "${STD_LEGS[@]}"
-state() {
-	git -C "$1" status --porcelain --untracked-files=all
-	git -C "$S" for-each-ref
-	git -C "$S" worktree list --porcelain
-}
 
 before=$(state "$W")
 out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
@@ -453,6 +344,34 @@ expect "dirt in the worktree is counted in the block" 0 'dirty 1' -- -C "$W" --m
 git -C "$W" checkout -q -- new.txt
 rm -f "$W"/gate-*.txt
 
+# The diffstat line (v0.268): its summary is the committed diff; a dirty tree
+# adds "; uncommitted: <N> files", N the dirty figure of the block's first
+# line, so the line never says "no changes" about a tree that has changes.
+# W has one commit; DSW is a branch off main with nothing committed.
+DSW=$S/.wt/ds-none
+git -C "$S" worktree add -q "$DSW" -b ds-none main
+ds_sum=$(git -C "$W" diff --shortstat "$(git -C "$W" merge-base main HEAD)" HEAD | sed 's/^ //')
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+out2=$("$PO" -C "$DSW" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+[[ -n $ds_sum && $(sed -n 1p <<<"$out") == *'  dirty 0' && $(sed -n 3p <<<"$out") == "diffstat vs merge-base(main): $ds_sum" &&
+	$(sed -n 1p <<<"$out2") == *'  dirty 0' && $(sed -n 3p <<<"$out2") == 'diffstat vs merge-base(main): no changes' ]] &&
+	ok "stamp: a clean tree prints the diffstat line unchanged" || bad "diffstat clean" "$out"$'\n---\n'"$out2"
+rm -f "$W"/gate-*.txt "$DSW"/gate-*.txt
+echo new >"$DSW/untracked.txt"
+out=$("$PO" -C "$DSW" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+ds_want='diffstat vs merge-base(main): no changes; uncommitted: 1 files'
+[[ $(sed -n 1p <<<"$out") == *'  dirty 1' && $(sed -n 3p <<<"$out") == "$ds_want" && $(sed -n 3p "$DSW/gate-1.txt") == "$ds_want" ]] &&
+	ok "stamp: a dirty tree with no commit prints \"no changes; uncommitted: 1 files\"" || bad "diffstat dirty, no commit" "$out"
+echo more >>"$W/new.txt"
+echo new >"$W/untracked.txt"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+ds_want="diffstat vs merge-base(main): $ds_sum; uncommitted: 2 files"
+[[ $(sed -n 1p <<<"$out") == *'  dirty 2' && $(sed -n 3p <<<"$out") == "$ds_want" && $(sed -n 3p "$W/gate-1.txt") == "$ds_want" ]] &&
+	ok "stamp: a dirty tree with a commit prints the committed summary then \"; uncommitted: N files\"" || bad "diffstat dirty, a commit" "$out"
+git -C "$W" checkout -q -- new.txt
+rm -f "$W/untracked.txt" "$W"/gate-*.txt
+git -C "$S" worktree remove --force "$DSW" && git -C "$S" branch -q -D ds-none
+
 # Logged to a file, stderr keeps po's own lines beside the gate's output.
 "$PO" -C "$W" --manifest "$TMP/s.toml" stamp >/dev/null 2>"$TMP/stamp.err"
 grep -q '^po stamp: gate in ' "$TMP/stamp.err" && grep -q '^   Doc-tests fake$' "$TMP/stamp.err" &&
@@ -465,8 +384,13 @@ stamp_fails() { # <name> <pattern> [stamp args]
 	local name=$1 pattern=$2
 	shift 2
 	expect "$name" 4 "$pattern" -- -C "$W" --manifest "$TMP/s.toml" stamp "$@"
-	compgen -G "$W/gate-*.txt" >/dev/null && bad "$name: a stamp file was written" "$(ls "$W")" ||
+	# v0.244: a stamp file found here is removed, so one failure cannot spill into the next test.
+	if compgen -G "$W/gate-*.txt" >/dev/null; then
+		bad "$name: a stamp file was written" "$(ls "$W")"
+		rm -f "$W"/gate-*.txt
+	else
 		ok "$name: no stamp file"
+	fi
 }
 stamp_manifest check=true "test=sh ./fake-test.sh" "clippy=echo lint >&2; exit 3" fmt=true
 stamp_fails "a failing leg is named" "gate leg 'clippy' \(echo lint >&2; exit 3\) exited 3"
@@ -499,11 +423,10 @@ out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
 	ok "a passing stamp's evidence block is byte-identical to the expected block" || bad "passing stamp block" "$out"$'\n--- file\n'"$(cat "$W/gate-1.txt" 2>&1)"
 rm -f "$W"/gate-*.txt
 # A command that leaves a process holding its output must not hang the stamp.
-# LEAK_SLEEP names the leftover (unique per suite run: the zero-padded PID is
-# in the duration, so pgrep finds only ours even with two suites at once); the
+# LEAK_SLEEP names the leftover (unique per suite run: SUITE_ID is in the
+# duration, so pgrep finds only ours even with two suites at once); the
 # leaker prints a good summary, so the leftover is the only fault.
-LEAK_ID=$(printf '%07d' $$)
-LEAK_SLEEP=3171.$LEAK_ID LEAK_TERM_SLEEP=3172.$LEAK_ID
+LEAK_SLEEP=3171.$SUITE_ID LEAK_TERM_SLEEP=3172.$SUITE_ID
 printf '%s\n' "sleep $LEAK_SLEEP &" 'echo "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"' >"$TMP/z-leak.sh"
 printf '%s\n' "( trap '' TERM; exec sleep $LEAK_TERM_SLEEP ) &" 'echo "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"' >"$TMP/z-leak-term.sh"
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
@@ -664,6 +587,89 @@ out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp --bin "$TMP/built-app" 2>/dev
 grep -qxF "bin sha256 $(printf built | sha256sum | cut -d' ' -f1) ($TMP/built-app)" <<<"$out" &&
 	ok "a --bin the gate builds is hashed after it; outside paths are absolute" || bad "--bin after gate" "$out"
 rm -f "$W"/gate-*.txt
+
+# [stamp] evidence (v0.236): the first line of a named file must name HEAD.
+EVH=$(git -C "$W" rev-parse HEAD)
+EVS=${EVH:0:7}
+git -C "$W" rev-parse --git-path info/exclude | { read -r x; printf 'rig-out/\n' >>"$(cd "$W" && realpath "$x")"; }
+ev_file() { mkdir -p "$W/rig-out" && printf '%s\n' "$1" >"$W/rig-out/verdict.txt"; }
+EVIDENCE='["rig-out/verdict.txt"]' stamp_manifest "${STD_LEGS[@]}"
+ev_file "commit $EVS binary 0123 PASS"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+code=$?
+[[ $code == 0 ]] && grep -qxF "evidence rig-out/verdict.txt: commit $EVS binary 0123 PASS" <<<"$out" &&
+	[[ $(tail -n 1 "$W/gate-1.txt") == "evidence rig-out/verdict.txt: commit $EVS binary 0123 PASS" ]] &&
+	ok "v0.236 a matching first line is copied into the block" || bad "v0.236 copy (exit $code)" "$out"
+[[ $(sed -n 2p "$W/gate-1.txt") == 'gate PASS: '* ]] && ok "v0.236 the evidence line leaves the block's second line alone" || bad "v0.236 second line"
+rm -f "$W"/gate-*.txt
+EVX=${EVS:0:6}$([[ ${EVS:6:1} == a ]] && echo b || echo a)
+ev_file "commit $EVX PASS"
+stamp_fails "v0.236 a verdict of another commit fails the stamp and writes no file" "rig-out/verdict.txt.*commit $EVX.*expected commit $EVS"
+ev_file "commit 1111111 PASS"
+stamp_fails "v0.236 a verdict of another commit (a different id) fails the stamp" "commit 1111111.*expected commit $EVS"
+rm -f "$W/rig-out/verdict.txt"
+stamp_fails "v0.236 a missing evidence file fails the stamp" 'rig-out/verdict.txt is missing'
+: >"$W/rig-out/verdict.txt"
+stamp_fails "v0.236 an empty evidence file fails the stamp" "no 'commit <id>' token"
+ev_file "commit none binary none"
+stamp_fails "v0.236 none as the commit fails the stamp" 'names commit none'
+ev_file "commit $EVS-dirty PASS"
+stamp_fails "v0.236 -dirty on a clean tree fails the stamp" 'the worktree is clean'
+ev_file "commit ${EVS:0:6} PASS"
+stamp_fails "v0.236 an id shorter than 7 characters fails" "commit '${EVS:0:6}'.*at least 7"
+# The id must differ from its upper case: force a letter into the first character (a sha of all digits would not).
+EVU=A${EVS:1}
+ev_file "commit ${EVU^^} PASS"
+stamp_fails "v0.236 an upper-case id fails" 'lower-case hex'
+echo more >>"$W/new.txt"
+ev_file "commit $EVS PASS"
+stamp_fails "v0.236 a dirty tree needs -dirty" "without -dirty; the worktree is dirty"
+ev_file "commit $EVS-dirty PASS"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+grep -qxF "evidence rig-out/verdict.txt: commit $EVS-dirty PASS" <<<"$out" &&
+	ok "v0.236 a dirty tree with -dirty is stamped" || bad "v0.236 dirty ok" "$out"
+git -C "$W" checkout -q -- new.txt
+rm -f "$W"/gate-*.txt
+# Read after the gate: a leg writes the file, the tree being clean (rig-out is ignored build output).
+rm -f "$W/rig-out/verdict.txt"
+EVIDENCE='["rig-out/verdict.txt"]' stamp_manifest "${STD_LEGS[@]}" "rig=mkdir -p rig-out; echo commit $EVS PASS >rig-out/verdict.txt"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+grep -qxF "evidence rig-out/verdict.txt: commit $EVS PASS" <<<"$out" &&
+	ok "v0.236 the file is read after the gate so a leg may write it" || bad "v0.236 after the gate" "$out"
+rm -f "$W"/gate-*.txt
+# A long first line is cut at 200 characters and redacted.
+long=$(printf 'x%.0s' $(seq 1 300))
+ev_file "commit $EVS password=hunter2hunter2 $long"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+line=$(grep '^evidence ' <<<"$out")
+[[ -n $line && $line != *hunter2hunter2* && ${#line} -le $((200 + 40)) && $line != *"$long"* ]] &&
+	ok "v0.236 a first line over 200 characters is cut and redacted" || bad "v0.236 cut and redact" "$line"
+rm -f "$W"/gate-*.txt
+# Only the first line counts.
+ev_file "commit $EVS PASS"$'\n'"commit 1111111 FAIL"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+[[ $(grep -c '^evidence ' <<<"$out") == 1 && $out != *FAIL* ]] &&
+	ok "v0.236 only the first line is read and copied" || bad "v0.236 first line only" "$out"
+rm -f "$W"/gate-*.txt
+# Two files, in the manifest's order.
+printf 'commit %s two\n' "$EVS" >"$W/rig-out/b.txt"
+EVIDENCE='["rig-out/verdict.txt", "rig-out/b.txt"]' stamp_manifest "${STD_LEGS[@]}"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+[[ $(tail -n 2 <<<"$out") == "evidence rig-out/verdict.txt: commit $EVS PASS"$'\n'"evidence rig-out/b.txt: commit $EVS two" ]] &&
+	ok "v0.236 one evidence line per file in the manifest's order" || bad "v0.236 order" "$out"
+rm -f "$W"/gate-*.txt "$W"/rig-out/*
+# No key: the block has no evidence line.
+stamp_manifest "${STD_LEGS[@]}"
+out=$("$PO" -C "$W" --manifest "$TMP/s.toml" stamp 2>/dev/null)
+[[ $out != *evidence* && $(wc -l <<<"$out") == 3 ]] &&
+	ok "v0.236 no evidence key leaves the block unchanged" || bad "v0.236 no key" "$out"
+rm -f "$W"/gate-*.txt
+for badpath in '"/etc/passwd"' '"../x"' '"a/../x"' '"rig-out/"' '""'; do
+	EVIDENCE="[$badpath]" stamp_manifest "${STD_LEGS[@]}"
+	expect "v0.236 a path with .. or an absolute path is refused at load ($badpath)" 2 'stamp\] evidence' -- -C "$W" --manifest "$TMP/s.toml" stamp
+done
+stamp_manifest "${STD_LEGS[@]}"
+rm -rf "$W/rig-out"
 
 # pytest counting ([gate] test_format = "pytest"): fixture outputs.
 py_stamp() { # <name> <count output line(s)> <want: "N" counted, or a refusal pattern> [leg ...]
@@ -1882,6 +1888,135 @@ assert len(s) == 3 and s[2]["confirmed_by"] == "ann" and s[1]["status"] == "open
 	ok "setup record re-writes the open steps and keeps the confirmed ones" || bad "setup record"
 expect "setup list in a repo with no steps is empty" 0 '^$' -- -C "$TMP/su1" --manifest "$SM" setup list
 
+# ---- private test blocks: the pool starts (v0.271) -------------------------
+# The private files (private/tests.d/) run from here on in the background, PO_TESTS_JOBS (default 4)
+# at a time, while the rest of this file runs. Each runs in a subshell of this runner as it is now, so
+# it sees the fixtures built above ($BM, $RLS, ...) and none a later section builds. Files tied by
+# "# needs:" lines run in one subshell, in file order (a file sees what the files it needs left
+# behind). A "# pool: first" file runs before the others in the pool's own shell, which the others
+# fork from (they see what it exports); a "# pool: after" file is sourced by this runner after the
+# pool ends, in its place below (it sees every section of this file). Each file's output and counts
+# are kept under $POOL and printed in file order under "private test blocks" below, so the run reads
+# as it did when the files ran one by one there.
+POOL=$TMP/pool
+mkdir -p "$POOL"
+POOL_ORDER=() POOL_FIRST=() POOL_PID=''
+declare -A POOL_KIND=() POOL_GROUP=()
+pool_head() { head -n 30 "$KITROOT/$1" | sed -n "s/^# $2: //p"; } # <unit> <key>: the words of its "# <key>:" lines
+for _pool_t in "$KITROOT"/private/tests.d/*.sh; do
+	[[ -f $_pool_t ]] || continue
+	_pool_u=private/tests.d/${_pool_t##*/}
+	section_wanted "$_pool_u" || continue
+	POOL_ORDER+=("$_pool_u")
+	read -r _pool_k _ <<<"$(pool_head "$_pool_u" pool)"
+	case ${_pool_k:-} in
+	first) POOL_KIND[$_pool_u]=first POOL_FIRST+=("$_pool_u") ;;
+	after) POOL_KIND[$_pool_u]=after ;;
+	*) POOL_KIND[$_pool_u]=group POOL_GROUP[$_pool_u]=$_pool_u ;;
+	esac
+done
+# A file and the pool files it needs share a group (the group's name is one of its files).
+for _pool_u in "${POOL_ORDER[@]}"; do
+	[[ ${POOL_KIND[$_pool_u]} == group ]] || continue
+	for _pool_n in $(pool_head "$_pool_u" needs); do
+		[[ -n ${POOL_GROUP[$_pool_n]:-} ]] || continue
+		_pool_from=${POOL_GROUP[$_pool_n]} _pool_to=${POOL_GROUP[$_pool_u]}
+		[[ $_pool_from != "$_pool_to" ]] || continue
+		for _pool_v in "${!POOL_GROUP[@]}"; do
+			[[ ${POOL_GROUP[$_pool_v]} != "$_pool_from" ]] || POOL_GROUP[$_pool_v]=$_pool_to
+		done
+	done
+done
+# The groups, the largest (in lines) first, so the long ones do not start last: "<lines> <file>..."
+POOL_GROUPS=$(
+	for _pool_g in $(printf '%s\n' "${POOL_GROUP[@]}" | sort -u); do
+		_pool_m=()
+		for _pool_u in "${POOL_ORDER[@]}"; do [[ ${POOL_GROUP[$_pool_u]:-} != "$_pool_g" ]] || _pool_m+=("$_pool_u"); done
+		printf '%s %s\n' "$(cd "$KITROOT" && cat "${_pool_m[@]}" | wc -l)" "${_pool_m[*]}"
+	done | sort -k1,1nr -k2
+)
+# The state the sections between here and the private files used to leave them: the desktop viewer's
+# dashboard settings, and the stamp-lock sections' lock (each group gets a lock of its own, so two
+# groups never queue on one) with no lock held.
+POOL_UNSET_HELD=0
+for _pool_u in tests/test-stamp-lock.sh tests/test-stamp-landed.sh; do
+	section_wanted "$_pool_u" && POOL_UNSET_HELD=1
+done
+if section_wanted tests/test-stamp-signal.sh && systemd-run --user --scope --quiet true >/dev/null 2>&1 && command -v pgrep >/dev/null; then
+	POOL_UNSET_HELD=1 # the signal section unsets it only where it runs its cases
+fi
+if ((${#POOL_ORDER[@]} > 0)); then
+	# shellcheck disable=SC2030 # the counts and exports set in here are the pool's own, on purpose
+	(
+		trap - EXIT
+		export PO_DASHBOARD_TEAM_ORDER="$TMP/no-team-order.json"
+		unset PO_DASHBOARD_DECISIONS_URL PO_STAMP_LOCK_HELD
+		((POOL_UNSET_HELD == 0)) || unset PO_DISPLAY_LOCK_HELD
+		export PO_STAMP_LOCK=$POOL/first.lock
+		for _pool_u in "${POOL_FIRST[@]}"; do
+			{
+				pass=0 fail=0 nblocks=0
+				section_begin "$_pool_u"
+				# shellcheck source=/dev/null
+				source "$KITROOT/$_pool_u"
+				section_end
+				printf '%s %s %s\n' "$pass" "$fail" "$nblocks" >"$POOL/${_pool_u##*/}.counts"
+			} >"$POOL/${_pool_u##*/}.out" 2>"$POOL/${_pool_u##*/}.err" </dev/null
+		done
+		# a file that exits leaves its exit code for the join below
+		trap 'printf "%s\n" "$?" >"$POOL/${_pool_u##*/}.rc"' EXIT
+		_pool_running=0
+		while read -r _ _pool_members; do
+			[[ -n $_pool_members ]] || continue
+			while ((_pool_running >= ${PO_TESTS_JOBS:-4})); do
+				wait -n
+				_pool_running=$((_pool_running - 1))
+			done
+			(
+				read -ra _pool_m <<<"$_pool_members"
+				_pool_u=''
+				trap 'printf "%s\n" "$?" >"$POOL/${_pool_u##*/}.rc"' EXIT
+				export PO_STAMP_LOCK=$POOL/${_pool_m[0]##*/}.lock
+				for _pool_u in "${_pool_m[@]}"; do
+					{
+						pass=0 fail=0 nblocks=0
+						section_begin "$_pool_u"
+						# shellcheck source=/dev/null
+						source "$KITROOT/$_pool_u"
+						section_end
+						printf '%s %s %s\n' "$pass" "$fail" "$nblocks" >"$POOL/${_pool_u##*/}.counts"
+					} >"$POOL/${_pool_u##*/}.out" 2>"$POOL/${_pool_u##*/}.err" </dev/null
+				done
+			) &
+			_pool_running=$((_pool_running + 1))
+		done <<<"$POOL_GROUPS"
+		wait
+	) &
+	POOL_PID=$!
+	# A runner that ends before the pool does takes the pool down with it (the EXIT trap of tests/lib.sh,
+	# run after this; pool_stop keeps the exit code for it). The pool's processes are stopped first, the
+	# list read again once none can fork, then all are ended, so no group starts in the meantime.
+	pool_tree() { local p; printf '%s\n' "$1"; for p in $(pgrep -P "$1"); do pool_tree "$p"; done; }
+	pool_stop() {
+		local rc=$? pids
+		if [[ -n $POOL_PID ]]; then
+			pids=$(pool_tree "$POOL_PID")
+			# shellcheck disable=SC2086 # one pid per word
+			kill -STOP $pids 2>/dev/null
+			pids=$(pool_tree "$POOL_PID")
+			# shellcheck disable=SC2086
+			kill -STOP $pids 2>/dev/null
+			# shellcheck disable=SC2086
+			kill -TERM $pids 2>/dev/null
+			# shellcheck disable=SC2086
+			kill -CONT $pids 2>/dev/null
+		fi
+		return "$rc"
+	}
+	_pool_trap=$(trap -p EXIT)
+	eval "${_pool_trap/#trap -- \'/trap -- \'pool_stop; }"
+fi
+
 # ---- kickoff --------------------------------------------------------------
 K=$TMP/kick
 git init -q -b main "$K"
@@ -2230,6 +2365,28 @@ out=$("$PO" -C "$HR/.wt/item-v1.0.4" --manifest "$TMP/s.toml" report 2>&1)
 grep -q '^Files changed: none$' <<<"$out" && grep -q '^v1.0.4 report — item-v1.0.4 at ' <<<"$out" &&
 	ok "a clean branch at main's tip reports no files" || bad "report clean" "$out"
 
+# v0.236: po close and po report read a block that has an evidence line.
+EC=$TMP/evclose
+make_repo "$EC"
+cp "$S/fake-test.sh" "$EC/fake-test.sh"
+git -C "$EC" add fake-test.sh && git -C "$EC" commit -qm fake
+git -C "$EC" worktree add -q "$EC/.wt/item-v1.0.3" -b item-v1.0.3
+EW=$EC/.wt/item-v1.0.3
+printf 'a\n' >"$EW/new.txt"
+git -C "$EW" add new.txt && git -C "$EW" commit -qm "v1.0.3: Third"
+printf 'rig-out/\n' >>"$(realpath "$(git -C "$EW" rev-parse --git-path info/exclude)")"
+mkdir -p "$EW/rig-out"
+printf 'commit %s PASS\n' "$(git -C "$EW" rev-parse --short HEAD)" >"$EW/rig-out/verdict.txt"
+EVIDENCE='["rig-out/verdict.txt"]' stamp_manifest "${STD_LEGS[@]}"
+sed -i 's/^\[versioning\]$/&\nadmin_prefix = "admin:"\nitem_commit = "v{version}: {title}"/' "$TMP/s.toml"
+"$PO" -C "$EW" --manifest "$TMP/s.toml" stamp >/dev/null 2>&1
+out=$("$PO" -C "$EW" --manifest "$TMP/s.toml" report 2>&1)
+code=$?
+[[ $code == 0 && $out == *'evidence rig-out/verdict.txt: commit '* ]] &&
+	out=$("$PO" -C "$EC" --manifest "$TMP/s.toml" close 1.0.3 2>&1) && [[ $? == 0 && $out != *refus* ]] &&
+	ok "v0.236 close and report accept a block with an evidence line" || bad "v0.236 close and report (report exit $code)" "$out"
+stamp_manifest "${STD_LEGS[@]}"
+
 # ---- status: idle time (item I) ---------------------------------------------
 ID=$TMP/idle
 make_repo "$ID"
@@ -2240,7 +2397,6 @@ git -C "$ID" worktree add -q "$IW" -b item-v1.0.3
 echo x >"$IW/new.txt"
 git -C "$IW" add new.txt
 git -C "$IW" commit -qm "v1.0.3: Third"
-ago() { printf '@%s' $(($(date +%s) - $1)); } # a touch -d / git date, <seconds> ago
 # idle_set <commit s> <gate s> <file s>: the three sources, that many seconds old.
 idle_set() {
 	GIT_COMMITTER_DATE=$(ago "$1") git -C "$IW" commit -q --amend --allow-empty --no-edit --reset-author --date="$(ago "$1")"
@@ -2439,9 +2595,6 @@ n_before=$(grep -c . "$BLOG")
 sha=$(sha256sum "$SLOG")
 out=$(TZ=Pacific/Auckland "$PO" -C "$S" --manifest "$TMP/s.toml" events 2>&1)
 code=$?
-# The table ends at the first blank line; failed stamps' tails follow it.
-# It reads all its input, so the writer never sees a closed pipe.
-table() { awk 'done { next } /^$/ { done = 1; next } { print }'; }
 out=$(table <<<"$out")
 rows=$(($(wc -l <<<"$out") - 1))
 [[ $code == 0 && $rows == 10 ]] && head -1 <<<"$out" | grep -qE '^TIME +KIND +ITEM +PROJECT +RESULT +AGENT +TOOK +LEGS$' &&
@@ -2946,7 +3099,7 @@ code=$?
 want=$(
 	printf 'HEAD %s (item-v1.0.3)  dirty 1\n' "$(git -C "$W" rev-parse HEAD)"
 	printf 'gate PASS: check/test/fmt/order   tests 5 passed\n'
-	printf 'diffstat vs merge-base(main): %s\n' "$(git -C "$W" diff --shortstat "$(git -C "$W" merge-base main HEAD)" HEAD | sed 's/^ //')"
+	printf 'diffstat vs merge-base(main): %s; uncommitted: 1 files\n' "$(git -C "$W" diff --shortstat "$(git -C "$W" merge-base main HEAD)" HEAD | sed 's/^ //')"
 	printf "prepare ran: sed -i 's/^ *//' messy.txt\n"
 	printf "prepare ran: echo p2 >>%s/order; echo 'test result: ok. 9 passed; 0 failed;'\n" "$TMP"
 )
@@ -3127,7 +3280,6 @@ code=$?
 	ok "doctor lists each adopter (~/ expanded, comments and blanks skipped), exit 0" || bad "doctor adopters (exit $code)" "$out"
 [[ $(grep -cE '^  manifest +ok$' <<<"$out") == 2 && $(grep -cE '^  status +ok$' <<<"$out") == 2 ]] &&
 	ok "doctor says the manifest parses and status runs" || bad "doctor ok lines" "$out"
-adopter_block() { awk -v p="$1" '$1 == "adopter" { on = ($2 == p) } on' <<<"$out"; }
 adopter_block "$KH/ad1" | grep -q '^  adopt  *\[hooks\] on_close$' && adopter_block "$KH/ad1" | grep -q '^  adopt  *\[layout\] owner_column$' &&
 	ok "doctor lists the optional keys a manifest does not set" || bad "doctor adopt keys" "$out"
 adopter_block "$KH/ad1" | grep -q '^  adopt  *\[kickoff\] preamble$' &&
@@ -3793,6 +3945,7 @@ fi
 # The logic is lib/po/dashboard_core.py (no GTK); bin/po-dashboard draws it.
 DB="$(dirname "$PO")/po-dashboard"
 DBLIB="$(dirname "$PO")/../lib/po"
+# shellcheck disable=SC2031 # the private-file pool sets the same in its own shell
 export PO_DASHBOARD_TEAM_ORDER="$TMP/no-team-order.json"  # never the tester's own saved order
 unset PO_DASHBOARD_DECISIONS_URL  # never the tester's own decisions feed
 block dashboard-core python3 -B -I - "$DBLIB" <<'PY'
@@ -4898,6 +5051,27 @@ check("dashboard projects: the feed shape, todo + doing + done + unlisted = All"
 _sr = c.project_screen({"project": "p", "items": _nc}, "all", pnow)
 check("dashboard project screen: a row keeps the full status, word and muted note, and the screen carries the lost line",
       _sr["rows"][-1]["status"] == "DONE" and _sr["rows"][-1]["note"] == "(no change needed: x)" and _sr["rows"][-1]["full"] == "DONE (no change needed: x)" and _sr["lost"] == "1 not in a filter: 58")
+# v0.248: the two stamp lines of an open item, the same words po status prints.
+_w_run = {"leg": "test", "leg_seconds": 75, "total_seconds": 200}
+_w_last = {"seconds": 252, "leg": "test", "leg_seconds": 190}
+check("v0.248 dashboard_core: the running-stamp line text",
+      c.stamp_running_text(_w_run) == "stamp running: leg test 1m15s, total 3m20s"
+      and c.stamp_running_text({"leg": "lint", "leg_seconds": 7, "total_seconds": 4000}) == "stamp running: leg lint 0m07s, total 66m40s"
+      and [c.stamp_running_text(x) for x in (None, "x", {}, {"leg": "test"}, dict(_w_run, leg=""), dict(_w_run, leg=3), dict(_w_run, leg_seconds=True),
+                                             dict(_w_run, leg_seconds=-1), dict(_w_run, total_seconds="200"), dict(_w_run, total_seconds=float("nan")))] == [""] * 10)
+check("v0.248 dashboard_core: the last-stamp line text",
+      c.last_stamp_text(_w_last) == "last stamp: 4m12s (slowest leg test 3m10s)"
+      and [c.last_stamp_text(x) for x in (None, [], {}, {"seconds": 252}, dict(_w_last, leg=None), dict(_w_last, leg_seconds=None), dict(_w_last, seconds=False))] == [""] * 7)
+_w_feed = c.parse_projects(json.dumps([{"project": "p", "items": [
+    {"item": "7", "status": "DOING", "stamp": _w_run, "last_stamp": _w_last}, {"item": "8", "status": "PAUSED", "last_stamp": _w_last},
+    {"item": "9", "status": "DONE", "stamp": _w_run, "last_stamp": _w_last}, {"item": "10", "status": "DOING", "stamp": "bad", "last_stamp": {"seconds": 5}}]}]))
+check("v0.248 dashboard projects: the feed's stamp and last_stamp are kept, an unreadable one reads as absent",
+      [(i["stamp"], i["last_stamp"]) for i in _w_feed[0]["items"]] == [(_w_run, _w_last), (None, _w_last), (_w_run, _w_last), (None, None)]
+      and [(i["stamp"], i["last_stamp"]) for i in c.parse_projects('[{"project": "q", "items": [{"item": "1", "status": "DOING"}]}]')[0]["items"]] == [(None, None)])
+check("v0.248 dashboard project screen: an open item's row carries its stamp lines, running first; a DONE row none",
+      [r["stamp_lines"] for r in c.project_screen(_w_feed[0], "all", pnow)["rows"]] == [
+          [], [], ["last stamp: 4m12s (slowest leg test 3m10s)"],
+          ["stamp running: leg test 1m15s, total 3m20s", "last stamp: 4m12s (slowest leg test 3m10s)"]])
 check("dashboard projects: the list given is not changed", [x["item"] for x in fi] == list("abcdef"))
 pf = c.parse_projects(open(sys.argv[1] + "/../../examples/projects-feed.json").read())
 pcl = c.project_check_lines(pf, datetime.datetime(2026, 10, 26, 1, 10, 0, tzinfo=utc))
@@ -5314,21 +5488,23 @@ check("team_same: a switch flipped off is not the same", not c.team_same(_TA, _t
 check("team_same: the free flag is not the same", not c.team_same(_TA, _tb(0, free=True)))
 check("team_same: a new or a dropped agent is not the same", not c.team_same(_TA, _TA + [{"agent": "x", "state": "idle 1 min"}]) and not c.team_same(_TA, _TA[:1]))
 check("team_same: a changed order is not the same", not c.team_same(_TA, list(reversed(_TA))))
-class _App209:  # as bin/po-dashboard on_team / on_view: counts Team redraws
+class _Lbl209:
+    def __init__(self): self.text = None
+    def set_text(self, t): self.text = t
+    def set_visible(self, v): self.text = v
+class _App209:  # the app c.team_arrived (bin/po-dashboard on_team) runs on: counts Team and Reports redraws
     def __init__(self, view="events"):
-        self.view, self.n, self.team, self.text, self.idle_moves = view, 0, [], None, 0
-        self.gate = c.TeamRedraw(self.redraw_team, lambda: self.view == "team")
+        self.view, self.n, self.team, self.team_text, self.reports_n, self.statuses = view, 0, [], None, 0, 0
+        self.team_failed, self.team_error = True, _Lbl209()
+        self.team_idle = {"agent-a": _Lbl209(), "agent-b": _Lbl209()}
+        self.team_redraw = c.TeamRedraw(self.redraw_team, lambda: self.view == "team")
+        self.gate = self.team_redraw
     def redraw_team(self):
         self.gate.dirty = False
         self.n += 1
-    def on_team(self, text, team):
-        if text != self.text:
-            same = c.team_same(self.team if self.text is not None else None, team)
-            self.text, self.team = text, team
-            if same:
-                self.idle_moves += 1
-            else:
-                self.gate.fetched(True)
+    def redraw_reports(self): self.reports_n += 1
+    def show_status(self): self.statuses += 1
+    def on_team(self, text, team): return c.team_arrived(self, text, team)
     def show(self, view):
         self.view = view
         if view == "team":
@@ -5351,7 +5527,11 @@ check("v0.209 team: the first show after a change redraws once", _t9.n == 1 and 
 _t9.show("events"); _t9.show("team")
 check("v0.209 team: a show with nothing changed redraws 0 times", _t9.n == 1, repr(_t9.n))
 _t9.on_team("d", _tD)
-check("v0.209 team: Team shown, only idle text changed: no redraw, the idle texts move on", _t9.n == 1 and _t9.idle_moves == 2, repr((_t9.n, _t9.idle_moves)))
+check("v0.209 team: Team shown, only idle text changed: no redraw, the idle labels move on", _t9.n == 1 and _t9.team_idle["agent-a"].text == "idle 6 min" and _t9.team_idle["agent-b"].text == "idle 2 min", repr((_t9.n, _t9.team_idle["agent-a"].text, _t9.team_idle["agent-b"].text)))
+check("v0.209 team: a roster change redraws the Reports once, an idle-only or real change of the same roster does not", _t9.reports_n == 1, repr(_t9.reports_n))
+_t8 = _App209(); _t8.on_team("a", _TA); _t8.on_team("b", _TA[:1])
+check("v0.209 team: a dropped agent redraws the Reports again", _t8.reports_n == 2, repr(_t8.reports_n))
+check("v0.209 team: an arrival clears the failed mark, hides the error and refreshes the status", _t9.team_failed is False and _t9.team_error.text is False and _t9.statuses == 4, repr((_t9.team_failed, _t9.team_error.text, _t9.statuses)))
 _t9.on_team("e", _tE)
 check("v0.209 team: Team shown, a real change redraws once", _t9.n == 2, repr(_t9.n))
 _t9.on_team("e", _tE)
@@ -5541,9 +5721,8 @@ grep -q 'GLib.timeout_add_seconds(core.REPORTS_TICK_SECONDS, self.reports_redraw
 	ok "v0.178 po-dashboard: the minute tick is armed and the view switch and Reports toggle redraw a dirty Reports" || bad "v0.178 tick/shown"
 [[ $(awk '/def on_range\(/,/def on_report_archive\(/' "$DB") == *'self.redraw_reports()'* && $(awk '/def apply_css\(/,/def step_of\(/' "$DB") == *'self.redraw_reports()'* ]] &&
 	ok "v0.178 po-dashboard: a range or variant change still redraws Reports directly" || bad "v0.178 range/variant"
-_ot=$(awk '/def on_team\(/,/def show_status\(/' "$DB")
-[[ $_ot == *'core.team_same('* && $_ot == *'self.team_redraw.fetched(True)'* && $_ot != *'self.redraw_team()'* ]] &&
-	ok "v0.209 po-dashboard: on_team compares with team_same and hands a real change to the Team gate, never redrawing itself" || bad "v0.209 on_team" "$_ot"
+[[ $(awk '/def on_team\(/,/def show_status\(/' "$DB") == *'core.team_arrived(self, text, team)'* ]] &&
+	ok "v0.209 po-dashboard: on_team hands the fetch to core.team_arrived, which the tests drive" || bad "v0.209 on_team"
 [[ $(awk '/def on_view\(/,/def fetch_worker\(/' "$DB") == *'self.team_redraw.shown()'* ]] &&
 	grep -q 'self.team_redraw = core.TeamRedraw(' "$DB" &&
 	ok "v0.209 po-dashboard: showing Team redraws it once when it went dirty while hidden" || bad "v0.209 team shown"
@@ -5935,12 +6114,17 @@ kill "$CHK_PID" 2>/dev/null
 wait "$CHK_PID" 2>/dev/null
 out=$(python3 -B "$DB" --url "http://127.0.0.1:1/" --check 2>&1)
 [[ $? == 2 && $out == *'cannot reach'* ]] && ok "po-dashboard --check with an unreachable URL exits 2" || bad "dashboard check unreachable" "$out"
+# v0.246: each window the smoke opens starts through run-scoped when one is on PATH, so it holds the display lock only
+# while it is open (a gate with [gate] display = "none" takes no outer lock); without one the smoke runs as before.
+SMOKE_RS=()
+command -v run-scoped >/dev/null 2>&1 && SMOKE_RS=(run-scoped)
 if python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
 	if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
 		# UI smoke: the window comes up with data and saves a screenshot.
 		# helper
-		python3 -I - "$SV/events.json" "$TMP/shot.png" "$DB" "$TMP/decisions.json" "$TMP/shot-decisions.png" "$TMP/team-limit.json" "$TMP/shot-team.png" "$TMP/shot-reports.png" "$(dirname "$PO")/../examples/projects-feed.json" "$TMP/shot-projects.png" <<'PY' &&
-import http.server, subprocess, sys, threading
+		PO_SMOKE_RS="${SMOKE_RS[*]}" python3 -I - "$SV/events.json" "$TMP/shot.png" "$DB" "$TMP/decisions.json" "$TMP/shot-decisions.png" "$TMP/team-limit.json" "$TMP/shot-team.png" "$TMP/shot-reports.png" "$(dirname "$PO")/../examples/projects-feed.json" "$TMP/shot-projects.png" <<'PY' &&
+import http.server, os, subprocess, sys, threading
+rs = os.environ["PO_SMOKE_RS"].split()  # v0.246: each window process starts through run-scoped when there is one; the 60 s limit is `timeout` inside run-scoped, so a wait for the display lock does not count
 body = open(sys.argv[1], "rb").read()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -5948,21 +6132,21 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 srv = http.server.HTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
-r = subprocess.run([sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--screenshot", sys.argv[2]], timeout=60)
+r = subprocess.run(rs + ["timeout", "60", sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--screenshot", sys.argv[2]], timeout=3900)
 if r.returncode == 0 and len(sys.argv) > 4:
-    r = subprocess.run([sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--decisions-url", sys.argv[4], "--view", "decisions", "--screenshot", sys.argv[5]], timeout=60)
+    r = subprocess.run(rs + ["timeout", "60", sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--decisions-url", sys.argv[4], "--view", "decisions", "--screenshot", sys.argv[5]], timeout=3900)
 if r.returncode == 0 and len(sys.argv) > 6:
-    r = subprocess.run([sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--team-url", sys.argv[6], "--view", "team", "--screenshot", sys.argv[7]], timeout=60)
+    r = subprocess.run(rs + ["timeout", "60", sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--team-url", sys.argv[6], "--view", "team", "--screenshot", sys.argv[7]], timeout=3900)
 if r.returncode == 0 and len(sys.argv) > 8:
-    r = subprocess.run([sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--view", "reports", "--screenshot", sys.argv[8]], timeout=60)
+    r = subprocess.run(rs + ["timeout", "60", sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--view", "reports", "--screenshot", sys.argv[8]], timeout=3900)
 if r.returncode == 0 and len(sys.argv) > 10:
-    r = subprocess.run([sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--projects-url", sys.argv[9], "--view", "projects", "--screenshot", sys.argv[10]], timeout=60)
+    r = subprocess.run(rs + ["timeout", "60", sys.executable, sys.argv[3], "--url", "http://127.0.0.1:%d/" % srv.server_address[1], "--projects-url", sys.argv[9], "--view", "projects", "--screenshot", sys.argv[10]], timeout=3900)
 sys.exit(r.returncode)
 PY
 			[[ -s $TMP/shot-projects.png ]] && ok "po-dashboard --view projects --screenshot saves the Projects pane" || bad "dashboard projects screenshot"
 		# Activating a Projects card (child-activated, as Enter/Space do) opens that project's screen.
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: timeout 60 python3 -I - "$DB" "$SV/events.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
 import http.server, importlib.machinery, importlib.util, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6017,7 +6201,7 @@ for e, a in zip(p, (True, False, True)): e["active"] = a
 json.dump(p, open(sys.argv[2], "w"))' "$(dirname "$PO")/../examples/projects-feed.json" "$TMP/v139-projects.json"
 		for _sink in slow ""; do
 			# helper
-			out=$(DBUS_SESSION_BUS_ADDRESS=disabled: timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/v139-projects.json" "$_sink" 2>/dev/null <<'PY'
+			out=$(DBUS_SESSION_BUS_ADDRESS=disabled: "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/v139-projects.json" "$_sink" 2>/dev/null <<'PY'
 import http.server, importlib.machinery, importlib.util, os, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6117,7 +6301,7 @@ json.dump([{"project": "orchard", "release": "release-23", "active": False, "las
     {"project": "grove", "release": "release-23", "last_event": None, "items": [{"item": "v1", "status": "DONE", "released": True}]}],
     open(sys.argv[1], "w"))' "$TMP/v140-projects.json"
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/v140-projects.json" 2>/dev/null <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/v140-projects.json" 2>/dev/null <<'PY'
 import http.server, importlib.machinery, importlib.util, json, os, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6206,7 +6390,7 @@ PY
 			bad "v0.140 GTK release post" "$out"
 		# v0.109: the errored project's card is greyed (po-errored) and says `feed error`; the others do not (the example feed's Projects screenshot above shows it).
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: timeout 60 python3 -I - "$DB" "$SV/events.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
 import http.server, importlib.machinery, importlib.util, os, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6255,7 +6439,7 @@ PY
 		[[ $out == errored-only ]] && ok "v0.109 po-dashboard greys only the errored project's card, says feed error and carries it in the tooltip" || bad "v0.109 errored card" "$out"
 		# v0.83: the release label is the last widget of the card's top row and of the screen header, right-aligned; `no release` is muted.
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: timeout 60 python3 -I - "$DB" "$SV/events.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
 import http.server, importlib.machinery, importlib.util, os, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6310,7 +6494,7 @@ PY
  {"project":"p","item":"3","title":"a","waiting_for":"a block","asked_at":"2026-10-24T11:00:00Z","kind":"action","id":"d-action","machine":"m","steps":[{"text":"one","expect":"x"},{"text":"two","expect":"y"}],"done_when":"pass"}]
 JSON
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: XDG_CONFIG_HOME="$TMP/xdg-drafts" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/drafts-feed.json" 2>/dev/null <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: XDG_CONFIG_HOME="$TMP/xdg-drafts" "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/drafts-feed.json" 2>/dev/null <<'PY'
 import gc, http.server, importlib.machinery, importlib.util, os, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6452,7 +6636,7 @@ PY
 		mkdir -p "$TMP/slow-bin" && printf '#!/bin/sh\nsleep 3\necho "a 1-1"\n' >"$TMP/slow-bin/pacman" && chmod +x "$TMP/slow-bin/pacman"
 		printf '[{"project":"p","item":"1","title":"Look","waiting_for":"a look","asked_at":"2026-10-29T10:00:00Z","kind":"action","id":"sl1","machine":"laptop","steps":[{"text":"open the Bookmarks menu","expect":"three bookmarks"}],"done_when":"pass","requires":{"package":"a-1-1-x86_64.pkg.tar.zst","sha256":"%s"},"fixtures":[],"checked_by":"rev","check_sha256":"%s","ready":{"build":"a 1-1","checked_at":"%s"}}]\n' "$sha" "$sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$TMP/slow-feed.json"
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: PATH="$TMP/slow-bin:$PATH" XDG_CONFIG_HOME="$TMP/xdg-slow" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/slow-feed.json" 2>&1 <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: PATH="$TMP/slow-bin:$PATH" XDG_CONFIG_HOME="$TMP/xdg-slow" "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/slow-feed.json" 2>&1 <<'PY'
 import gc, http.server, importlib.machinery, importlib.util, os, sys, threading, time
 sys.dont_write_bytecode = True
 import gi
@@ -6513,7 +6697,7 @@ PY
  {"project":"p","item":"3","title":"a","waiting_for":"a block","asked_at":"2026-10-24T11:00:00Z","kind":"action","id":"t-action","machine":"m","steps":[{"text":"one","expect":"x"},{"text":"two","expect":"y"}],"done_when":"pass"}]
 JSON
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: XDG_CONFIG_HOME="$TMP/xdg-toggle" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/toggle-feed.json" "$TMP/xdg-toggle" 2>&1 <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: XDG_CONFIG_HOME="$TMP/xdg-toggle" "${SMOKE_RS[@]}" timeout 60 python3 -I - "$DB" "$SV/events.json" "$TMP/toggle-feed.json" "$TMP/xdg-toggle" 2>&1 <<'PY'
 import gc, http.server, importlib.machinery, importlib.util, json, os, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6596,7 +6780,7 @@ PY
 		# the project screen on DOING newest first with the same small buttons as every other control.
 		printf '[{"agent":"ada","state":"WORKING","now":"1.4","owns":["1.4"],"usage":{"five_hour":0.22,"seven_day":0.64}},{"agent":"bo","state":"idle 3h","owns":[],"usage":{"five_hour":0.22,"seven_day":0.64}},{"agent":"cy","state":"idle 1h","owns":[]}]\n' >"$TMP/v142-team.json"
 		# helper
-		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: timeout 90 python3 -I - "$DB" "$SV/events.json" "$TMP/v142-team.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
+		out=$(DBUS_SESSION_BUS_ADDRESS=disabled: "${SMOKE_RS[@]}" timeout 90 python3 -I - "$DB" "$SV/events.json" "$TMP/v142-team.json" "$(dirname "$PO")/../examples/projects-feed.json" 2>/dev/null <<'PY'
 import gc, http.server, importlib.machinery, importlib.util, os, sys, threading
 sys.dont_write_bytecode = True
 import gi
@@ -6785,7 +6969,7 @@ RUNNER=$(readlink -f "${BASH_SOURCE[0]}")
 mkdir -p "$TMP/crash"
 mini() { # <name> <body>: a copy of the runner with <body> as its only content
 	{
-		sed -n '1,/^# expect <name>/p' "$RUNNER"
+		sed -n '1,/^# expect <name>/p' "$RUNNER" | sed "s|^TESTS_DIR=.*|TESTS_DIR=$(printf '%q' "$TESTS_DIR")|"
 		printf '%s\n' "$2"
 		sed -n '/^# ---- run end/,$p' "$RUNNER"
 	} >"$TMP/crash/$1.sh"
@@ -6860,16 +7044,24 @@ code=$?
 rm -f "$W"/gate-*.txt
 printf '%s[gate]\ntest_count_cmd = "true"\nrun_sentinel = "yes"\n' "$GOOD_MANIFEST" >"$TMP/m.toml"
 expect "run_sentinel must be \"required\"" 2 'run_sentinel must be "required": yes' -- -C "$W" --manifest "$TMP/m.toml" stamp
+printf '%s[gate]\ntest_count_cmd = "true"\ndisplay = "x"\n' "$GOOD_MANIFEST" >"$TMP/m.toml"
+expect "manifest: [gate] display = \"x\" is refused with the message" 2 'display must be "none": x' -- -C "$W" --manifest "$TMP/m.toml" stamp
+printf '%s[gate]\ncommand = "true"\ndisplay = "none"\n' "$GOOD_MANIFEST" >"$TMP/m.toml"
+out=$("$PO" -C "$W" --manifest "$TMP/m.toml" status 2>&1)
+code=$?
+[[ $code == 0 && $out != *'display must be'* ]] && ok "manifest: [gate] display = \"none\" is accepted" || bad "manifest: [gate] display = \"none\" is accepted" "exit $code: $out"
 
 # Self-audit: a multi-check heredoc or `bash -c` block must go through `block`.
 audit=$(awk '
+	FNR == 1 { prev = "" }
 	{ line = $0 }
 	line ~ /^[ \t]*#/ { prev = line; next }
 	(line ~ ("python" "3 ([^<]* )?- [^<]*<<") || line ~ ("bash" " -c ")) && line !~ /^[ \t]*(block|crash_case) / && prev !~ /^[ \t]*# helper$/ {
-		printf "%d: %s\n", NR, line
+		printf "%s:%d: %s\n", FILENAME, FNR, line
 	}
 	{ prev = line }
-' "$RUNNER")
+' "$RUNNER" "$KITROOT"/tests/test-*.sh)
+audit+=$(sections_audit "$KITROOT")
 [[ -z $audit ]] && ok "self-audit: every python and shell block goes through block (or is marked # helper)" ||
 	bad "self-audit: a block is not run through block" "$audit"
 
@@ -7950,18 +8142,22 @@ git -C "$AS" checkout -q -- po.toml
 
 # ---- po land (v0.181): rebase, stamp, close, changelog, push in one command ----
 # Stubs live outside every fixture repo: a gate that records each run (and
-# whether the item's tag exists yet) and fails on demand, and a push command
-# that records what it was given. Both append to one order file.
+# whether the item's tag exists yet), sources gate.hook when there is one (a sh
+# snippet: what happens while the stamp runs) and fails on demand, and a push command
+# that records what it was given, prints what push.say (a sh snippet) tells it
+# to and exits 3 when push.fail exists. Both append to one order file.
 LD=$TMP/land
 mkdir -p "$LD"
 cat >"$LD/gate.sh" <<EOF
 printf 'stamp %s tag=%s\n' "\$(git rev-parse HEAD)" "\$(git tag -l v1.0.3 | grep -c .)" >>"$LD/order"
+[ -e "$LD/gate.hook" ] && . "$LD/gate.hook"
 [ -e "$LD/gate.fail" ] && { echo "stub gate: failing as told"; exit 1; }
 exit 0
 EOF
 cat >"$LD/push.sh" <<EOF
 printf 'push repo=%s tag=%s env=%s/%s/%s\n' "\$1" "\$(git -C "\$1" tag -l v1.0.3 | grep -c .)" "\$PO_VERSION" "\$PO_TAG" "\$(git -C "\$1" rev-parse --short "\$PO_ADMIN_COMMIT")" >>"$LD/order"
-[ -e "$LD/push.fail" ] && { echo "stub push: failing as told" >&2; exit 3; }
+[ -e "$LD/push.say" ] && . "$LD/push.say"
+[ -e "$LD/push.fail" ] && exit 3
 exit 0
 EOF
 # land_manifest <file> <with-push> <with-changelog>
@@ -7978,53 +8174,7 @@ land_manifest() {
 LM=$LD/land.toml && land_manifest "$LM" 1 1
 LM_NOPUSH=$LD/nopush.toml && land_manifest "$LM_NOPUSH" 0 1
 LM_NOCL=$LD/nochangelog.toml && land_manifest "$LM_NOCL" 1 0
-# make_lrepo <dir> [behind]: make_brepo's backlog plus a CHANGELOG.md, the
-# v1.0.3 branch one item commit with a passing stamp; with `behind`, main
-# then moves on by one commit (the branch needs a rebase).
-make_lrepo() {
-	local dir=$1
-	git init -q -b main "$dir"
-	git -C "$dir" config user.name "Boundary PO"
-	git -C "$dir" config user.email po@example.invalid
-	mkdir -p "$dir/docs/backlog"
-	cat >"$dir/docs/BACKLOG.md" <<'EOF'
-# Backlog
-
-Epic one — **v1.0.3 DOING; spec backlog/v1.md** · E0 — v1.0.2 DONE (tag v1.0.2).
-
-| Item | Title | Status |
-|---|---|---|
-| v1.0.1 | First | DONE |
-| v1.0.3 | Third | DOING |
-EOF
-	cat >"$dir/docs/backlog/v1.md" <<'EOF'
-# v1 specs
-
-## v1.0.1 — First — DONE
-
-## v1.0.2 — Second — DONE (no bump)
-
-## v1.0.3 — Third — DOING
-
-Body of three.
-EOF
-	printf '# Changelog\n\n## Unreleased\n\n### An older entry (v1.0.2)\n\n- the second thing.\n\n## Release 1 (2026-01-01): first\n\n- the first thing.\n' >"$dir/CHANGELOG.md"
-	git -C "$dir" add -A
-	git -C "$dir" commit -qm init
-	git -C "$dir" tag v1.0.2
-	git -C "$dir" worktree add -q "$dir/.wt/item-v1.0.3" -b item-v1.0.3
-	echo three >"$dir/.wt/item-v1.0.3/three.txt"
-	git -C "$dir/.wt/item-v1.0.3" add three.txt
-	git -C "$dir/.wt/item-v1.0.3" commit -qm "v1.0.3: Third"
-	"$PO" -C "$dir/.wt/item-v1.0.3" --manifest "$LM" stamp >/dev/null 2>&1
-	if [[ ${2:-} == behind ]]; then
-		echo other >"$dir/other.txt"
-		git -C "$dir" add other.txt
-		git -C "$dir" commit -qm "admin: main moves on"
-	fi
-	: >"$LD/order"
-	rm -f "$LD/gate.fail" "$LD/push.fail"
-}
+LM_URL=$LD/url.toml && sed 's|{repo}"$|{repo} https://u:secret@example.invalid/r.git"|' "$LM" >"$LM_URL" # a credential in the push command
 lsnap() { # everything a land could touch, in and around one fixture
 	git -C "$1" for-each-ref --format='%(refname) %(objectname)'
 	git -C "$1" worktree list --porcelain
@@ -8169,16 +8319,106 @@ new_tip=$(git -C "$L6" rev-parse item-v1.0.3)
 	ok "the worktree stays at the rebased tip, clean, and the old tip is printed" || bad "R6 worktree state" "$(cat "$LD/land-6.err")"
 [[ ! -e $L6/.wt/item-v1.0.3/gate-2.txt ]] && ok "the failed stamp wrote no gate file" || bad "gate file written on failure"
 
-# A failing push: exit 7, the boundary stands.
+# A failing push (v0.245): exit 7, the boundary stands, and the one stdout line
+# carries the push command and the last lines of its output.
 L7=$TMP/land-7
 make_lrepo "$L7"
 "$PO" -C "$L7" --manifest "$LM" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
 touch "$LD/push.fail"
-out=$("$PO" -C "$L7" --manifest "$LM" land 1.0.3 2>/dev/null)
+cat >"$LD/push.say" <<'EOF'
+i=1
+while [ "$i" -le 7 ]; do
+	echo "push error line $i" >&2
+	[ "$i" -lt 6 ] || echo >&2
+	i=$((i + 1))
+done
+EOF
+out=$("$PO" -C "$L7" --manifest "$LM" land 1.0.3 2>"$LD/land-7.err")
 code=$?
-rm -f "$LD/push.fail"
-[[ $code == 7 && $out == 'land: PUSH FAILED (exit 3)' ]] && git -C "$L7" show-ref -q refs/tags/v1.0.3 && [[ ! -d $L7/.wt/item-v1.0.3 ]] &&
-	ok "a failing push exits 7 with 'land: PUSH FAILED (exit n)'; the close stands" || bad "push failure (exit $code)" "$out"
+[[ $code == 7 && $out == "land: PUSH FAILED (exit 3) push: sh $LD/push.sh $L7 output: push error line 3 / push error line 4 / push error line 5 / push error line 6 / push error line 7" ]] &&
+	git -C "$L7" show-ref -q refs/tags/v1.0.3 && [[ ! -d $L7/.wt/item-v1.0.3 ]] &&
+	ok "land: a failing push prints the command and its last output lines in one PUSH FAILED line" || bad "push failure (exit $code)" "$out"
+[[ $(grep -c '^push error line [1-7]$' "$LD/land-7.err") == 7 && $(grep '^push error line' "$LD/land-7.err" | sort -c 2>&1) == '' ]] &&
+	ok "land: the push output still reaches stderr in full" || bad "push output on stderr" "$(cat "$LD/land-7.err")"
+
+L7B=$TMP/land-7b
+make_lrepo "$L7B"
+"$PO" -C "$L7B" --manifest "$LM" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
+touch "$LD/push.fail"
+out=$("$PO" -C "$L7B" --manifest "$LM" land 1.0.3 2>/dev/null)
+code=$?
+[[ $code == 7 && $out == "land: PUSH FAILED (exit 3) push: sh $LD/push.sh $L7B output: (none)" ]] &&
+	ok "land: a failing push with no output says output: (none)" || bad "push failure without output (exit $code)" "$out"
+
+# A credential in a URL (the command's and the output's), a 400-character line, control characters.
+L7C=$TMP/land-7c
+make_lrepo "$L7C"
+"$PO" -C "$L7C" --manifest "$LM_URL" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
+touch "$LD/push.fail"
+cat >"$LD/push.say" <<'EOF'
+echo "fatal: unable to access 'https://u:secret@example.invalid/r.git/'" >&2
+printf 'ctl\tA\001B\342\200\250C\n' >&2
+printf '%0400d\n' 0 | tr 0 x >&2
+EOF
+out=$("$PO" -C "$L7C" --manifest "$LM_URL" land 1.0.3 2>/dev/null)
+code=$?
+long=1
+rest=${out#*' push: '}
+while IFS= read -r field; do ((${#field} <= 200)) || long=0; done < <(sed 's| output: |\n|; s| / |\n|g' <<<"$rest")
+[[ $code == 7 && $long == 1 && $out == *" push: sh $LD/push.sh $L7C https://***@example.invalid/r.git output: fatal: unable to access 'https://***@example.invalid/r.git/' / ctl A B C / xxxx"*'xxxx...' ]] &&
+	[[ $out != *secret* && $out != *x"$(printf '%0200d' 0 | tr 0 x)"* && $(wc -l <<<"$out") == 1 ]] &&
+	ok "land: a long output line is cut and a credentialed URL is masked" || bad "cut and mask (exit $code)" "$out"
+
+# The whole line stops at 900 characters.
+L7D=$TMP/land-7d
+make_lrepo "$L7D"
+"$PO" -C "$L7D" --manifest "$LM" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
+touch "$LD/push.fail"
+cat >"$LD/push.say" <<'EOF'
+for c in a b c d e; do printf '%0400d\n' 0 | tr 0 "$c" >&2; done
+EOF
+out=$("$PO" -C "$L7D" --manifest "$LM" land 1.0.3 2>/dev/null)
+code=$?
+[[ $code == 7 && ${#out} == 900 && $out == 'land: PUSH FAILED (exit 3) push: '*' / dddd'*'...' && $out != *$'\n'* ]] &&
+	ok "land: the whole PUSH FAILED line is cut at 900 characters" || bad "900-character cut (exit $code, ${#out} characters)" "$out"
+
+# A succeeding push that prints: the OK line as before, the output on stderr; nothing left in TMPDIR.
+L7E=$TMP/land-7e
+LT=$TMP/land-tmp
+mkdir -p "$LT"
+make_lrepo "$L7E"
+"$PO" -C "$L7E" --manifest "$LM" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
+printf 'echo "To example.invalid:r.git"\necho "   abc1234..def5678  main -> main" >&2\n' >"$LD/push.say"
+out=$(TMPDIR=$LT "$PO" -C "$L7E" --manifest "$LM" land 1.0.3 2>"$LD/land-7e.err")
+code=$?
+[[ $code == 0 && $out == "land: OK v1.0.3 admin $(git -C "$L7E" rev-parse --short main) push ok" ]] &&
+	grep -qx 'To example.invalid:r.git' "$LD/land-7e.err" && grep -qx '   abc1234..def5678  main -> main' "$LD/land-7e.err" &&
+	ok "land: a succeeding push prints the OK line unchanged" || bad "push ok (exit $code)" "$out
+$(cat "$LD/land-7e.err")"
+left_ok=$(ls -A "$LT")
+
+# A failing push after a 3-line error (one line on stdout, two on stderr): the same, and its line is noted here.
+L7F=$TMP/land-7f
+make_lrepo "$L7F"
+"$PO" -C "$L7F" --manifest "$LM" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
+touch "$LD/push.fail"
+cat >"$LD/push.say" <<'EOF'
+echo "To example.invalid:r.git"
+echo " ! [rejected]        main -> main (fetch first)" >&2
+echo "error: failed to push some refs to 'example.invalid:r.git'" >&2
+EOF
+ls_before=$(ls -A "$LT")
+out=$(TMPDIR=$LT "$PO" -C "$L7F" --manifest "$LM" land 1.0.3 2>/dev/null)
+code=$?
+ls_after=$(ls -A "$LT")
+[[ $code == 7 && $out == "land: PUSH FAILED (exit 3) push: sh $LD/push.sh $L7F output: To example.invalid:r.git / ! [rejected]        main -> main (fetch first) / error: failed to push some refs to 'example.invalid:r.git'" ]] &&
+	[[ -z $left_ok && -z $ls_before && -z $ls_after ]] &&
+	ok "land: no temp file is left behind" || bad "temp file left (exit $code)" "after the push that passed: ${left_ok:-(empty)}
+before the failing land: ${ls_before:-(empty)}
+after it: ${ls_after:-(empty)}
+$out"
+printf '     note: %s\n     note: ls of TMPDIR before the failing land: %s; after: %s\n' "$out" "${ls_before:-(empty)}" "${ls_after:-(empty)}"
+rm -f "$LD/push.fail" "$LD/push.say"
 
 # po close --changelog-file on its own.
 L8=$TMP/land-8
@@ -8201,13 +8441,14 @@ cl=$(git -C "$L8" show main:CHANGELOG.md)
 	ok "with no Unreleased heading, close inserts the heading and the block before the first release" || bad "changelog without heading" "$cl"
 
 # po status: a DOING branch behind main is marked, in the table and in --json.
+# make_lrepo stamped the item, so since v0.248 its object ends in last_stamp.
 L9=$TMP/land-9
 make_lrepo "$L9"
 expect "status: a branch at main's tip carries no mark" 0 'branch item-v1\.0\.3  [0-9a-f]+  ahead 1  behind 0  idle [0-9hm]+$' -- -C "$L9" --manifest "$LM" status
-expect "status --json: needs_rebase false at main's tip" 0 '^\[\{"item":"1\.0\.3","idle_hours":0,"needs_rebase":false\}\]$' -- -C "$L9" --manifest "$LM" status --json
+expect "status --json: needs_rebase false at main's tip" 0 '^\[\{"item":"1\.0\.3","idle_hours":0,"needs_rebase":false,"last_stamp":\{"seconds":[0-9]+,"leg":"[a-z]+","leg_seconds":[0-9]+\}\}\]$' -- -C "$L9" --manifest "$LM" status --json
 git -C "$L9" commit -q --allow-empty -m "admin: main moves on"
 expect "status: a DOING branch behind main carries 'needs rebase' after its behind count, idle still last" 0 'branch item-v1\.0\.3  [0-9a-f]+  ahead 1  behind 1  needs rebase  idle [0-9hm]+$' -- -C "$L9" --manifest "$LM" status
-expect "status --json: needs_rebase true behind main" 0 '"item":"1\.0\.3","idle_hours":0,"needs_rebase":true\}' -- -C "$L9" --manifest "$LM" status --json
+expect "status --json: needs_rebase true behind main" 0 '"item":"1\.0\.3","idle_hours":0,"needs_rebase":true,"last_stamp":\{"seconds":[0-9]+,"leg":"[a-z]+","leg_seconds":[0-9]+\}\}\]$' -- -C "$L9" --manifest "$LM" status --json
 expect "prune lists no land record while the item is DOING with a branch" 0 '^KEPT' -- -C "$L9" --manifest "$LM" prune
 "$PO" -C "$L9" --manifest "$LM" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
 out=$("$PO" -C "$L9" --manifest "$LM" prune 2>&1)
@@ -8219,244 +8460,151 @@ expect "prune lists a land record whose item is DONE (listed, not removed)" 0 '^
 expect "land takes one version" 1 'usage: po land' -- -C "$L9" --manifest "$LM" land
 expect "land rejects unknown options" 1 "land: unknown argument '--force'" -- -C "$L9" --manifest "$LM" land 1.0.3 --force
 
-# ---- tiered gate (v0.182): po stamp --tier fast|full, # covers: lines, full at close/land/release ----
-# A fixture repo whose [stamp] test_files are t/suite.sh and the files of t/d/; the fake suite
-# records the units it was given in $TG/args and passes one check per unit, so the count says how
-# many units ran. Units: t/suite.sh covers lib/, a.sh covers lib/x.sh, b.sh covers lib/ (a // leader), c.sh has no covers
-# line, d.sh covers etc/thing (a -- leader). The full suite is all five.
-TG=$TMP/tier
-mkdir -p "$TG"
+# ---- test review of release 35 (v0.270): the cases lib/po changed for after 2173b3b without a check ----
+# One check per case, named "v0.270 <case>". Each pins a behaviour that was already right: none fails
+# on the unchanged lib/po; they fail when the behaviour is broken.
+# v270_unit <repo> <manifest> <shell text>: runs the text in a shell that sourced the libraries and loaded the manifest from <repo>, as bin/po does; prints its output (stderr too).
+v270_unit() {
+	# helper
+	(cd "$1" && bash -c 'for f in manifest backlog git status prune stamp fresh; do . "$1/lib/po/$f.sh"; done; mf=$2; po_worktrees_load; cd "$PO_MAIN_WT"; po_manifest_load "$mf"; eval "$3"' _ "$KITROOT" "$2" "$3" 2>&1)
+}
+m "${GOOD_MANIFEST}[close]
+changelog_heading = \"Unreleased\"
+"
+expect "v0.270 close changelog_heading without ## is refused" 2 '\[close\] changelog_heading must be a "## heading" line: Unreleased' -- -C "$R" --manifest "$TMP/m.toml" status
+m "${GOOD_MANIFEST}[close]
+changelog = \"\"
+"
+expect "v0.270 close changelog empty path is refused" 2 '\[close\] changelog needs a non-empty "path"' -- -C "$R" --manifest "$TMP/m.toml" status
+m "${GOOD_MANIFEST}[land]
+push = \"\"
+"
+expect "v0.270 land push empty is refused" 2 '\[land\] push needs a non-empty "command"' -- -C "$R" --manifest "$TMP/m.toml" status
+m "${GOOD_MANIFEST}[stamp]
+lock_wait_secs = \"soon\"
+"
+expect "v0.270 stamp lock_wait_secs non-integer is refused" 2 '\[stamp\] lock_wait_secs must be an integer \(seconds\): soon' -- -C "$R" --manifest "$TMP/m.toml" status
+m "${GOOD_MANIFEST}[gate]
+test_format = \"gradle\"
+test_results_glob = \"\"
+"
+expect "v0.270 gate test_results_glob empty is refused" 2 '\[gate\] test_results_glob must not be empty' -- -C "$R" --manifest "$TMP/m.toml" status
+
+# A custom [close] changelog_heading: the plan inserts that heading (not "## Unreleased") above the block.
+L270=$TMP/land-270
+make_lrepo "$L270"
+sed 's/^changelog = "CHANGELOG.md"$/&\nchangelog_heading = "## Pending"/' "$LM" >"$LD/pending.toml"
+out=$("$PO" -C "$L270" --manifest "$LD/pending.toml" close 1.0.3 --body-file "$LD/body.txt" --changelog-file "$LD/changelog.md" 2>&1)
+grep -qxF -- '+## Pending' <<<"$out" && grep -qxF -- '+### Third thing lands (v1.0.3)' <<<"$out" && ! grep -qxF -- '+## Unreleased' <<<"$out" &&
+	ok "v0.270 close changelog_heading custom heading is the one inserted" || bad "v0.270 custom heading" "$out"
+
+# prune: a land record of a DOING item whose branch is gone is stale, with the reason "no branch <branch>".
+L270B=$TMP/land-270b
+make_lrepo "$L270B"
+"$PO" -C "$L270B" --manifest "$LM" land record 1.0.3 --spec-met --by reviewer >/dev/null 2>&1
+git -C "$L270B" worktree remove --force "$L270B/.wt/item-v1.0.3"
+git -C "$L270B" branch -qD item-v1.0.3
+expect "v0.270 prune: a stale land record whose branch is gone says no branch" 0 '^  v1\.0\.3  no branch item-v1\.0\.3  \(.*/po-land/1\.0\.3\)$' -- -C "$L270B" --manifest "$LM" prune
+
+# po_fresh_admin_only and po_fresh_gate_path, called on their own.
+sed '1a admin_prefix = "admin:"' <<<"$GOOD_MANIFEST" >"$TMP/m270.toml"
+printf '[stamp]\ntest_def = "x"\ntest_files = ["t/"]\n' >>"$TMP/m270.toml"
+orphan=$(git -C "$R" commit-tree 'HEAD^{tree}' -m orphan)
+got=$(v270_unit "$R" "$TMP/m270.toml" "po_fresh_admin_only $orphan main $orphan main; echo \"rc=\$? \$PO_FRESH_ADV_WHY\"")
+[[ $got == "rc=1 $(git -C "$R" rev-parse --short "$orphan") is not an ancestor of $(git -C "$R" rev-parse --short main)" ]] &&
+	ok "v0.270 po_fresh_admin_only: a base that is not an ancestor of main's tip is refused, naming both" || bad "v0.270 not an ancestor" "$got"
+# shellcheck disable=SC2016
+got=$(v270_unit "$R" "$TMP/m270.toml" 'for p in po.toml lib/x bin/x tests/x private/x t/b.sh docs/a README.md; do po_fresh_gate_path "$p" && printf "%s:y " "$p" || printf "%s:n " "$p"; done')
+[[ $got == 'po.toml:y lib/x:y bin/x:y tests/x:y private/x:y t/b.sh:y docs/a:n README.md:n ' ]] &&
+	ok "v0.270 po_fresh_gate_path without [stamp.fast] ignore: po.toml, lib, bin, tests, private and test_files may, other paths may not" || bad "v0.270 gate path without ignore" "$got"
+
+# stamp lock: no flock on PATH, and a holder whose line arrives late.
+got=$(v270_unit "$R" "$TMP/m270.toml" "PATH='$TMP/nobin'; po_stamp_lock; echo \"rc=\$?\"")
+[[ $got == $'po stamp: flock not found; stamps are not serialised\nrc=0' ]] &&
+	ok "v0.270 stamp lock: no flock on PATH warns and goes on unserialised" || bad "v0.270 flock not found" "$got"
+HL270=$TMP/holder270.lock
+: >"$HL270"
+(
+	exec 9>>"$HL270"
+	flock -n 9
+	sleep 0.4
+	printf '4242 holdrepo 1.0.8 %s\n' "$(date +%s)" >"$HL270"
+	sleep 5
+) &
+hp270=$!
+for _ in $(seq 50); do flock -n "$HL270" true 2>/dev/null || break; sleep 0.05; done
+got=$(PO_STAMP_LOCK=$HL270 PO_DISPLAY_LOCK_HELD=1 PO_STAMP_ITEM=1.0.9 v270_unit "$R" "$TMP/m270.toml" 'po_stamp_lock; echo "rc=$?"')
+pkill -KILL -P "$hp270" 2>/dev/null
+kill -KILL "$hp270" 2>/dev/null
+wait "$hp270" 2>/dev/null
+[[ $got == *'(holdrepo 1.0.8, pid 4242, running '* ]] &&
+	ok "v0.270 stamp lock: a holder line written 0.4 s after the lock is waited for, not read as empty" || bad "v0.270 holder retry" "$got"
+
+# po_stamp_progress_live: the slack is 2 s, so a stamp that started 2 s before this process is live and 3 s before is not.
+# shellcheck disable=SC2016
+got=$(v270_unit "$R" "$TMP/m270.toml" 'po_proc_start $$; s=$PO_PROC_START; for d in 2 3; do po_stamp_progress_live $$ $((s - d)) && printf "%s:live " "$d" || printf "%s:dead " "$d"; done')
+[[ $got == '2:live 3:dead ' ]] &&
+	ok "v0.270 stamp progress: the 2 s slack edge, a start 2 s later is live and 3 s later is not" || bad "v0.270 progress slack" "$got"
+
+# rig.sh: a non-integer [rig] silence, and rig_progress called directly.
+printf '%s[rig]\nsilence = "soon"\n' "$GOOD_MANIFEST" >"$TMP/rig270.toml"
 # helper
-cat >"$TG/suite.sh" <<EOF
-printf '%s\n' "\$*" >"$TG/args"
-echo "test result: ok. \$# passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
-EOF
-TG_FULL='t/suite.sh t/d/a.sh t/d/b.sh t/d/c.sh t/d/d.sh'
-# tier_manifest <file> [tier=<v>] [fast=0] [always=<toml array>] [ignore=<toml array>] [command=<v>]
-tier_manifest() {
-	local f=$1 tier='' fast=1 always='["t/suite.sh"]' ignore='["CHANGELOG.md", "docs/"]' command="sh $TG/suite.sh {selected}" a
-	shift
-	for a; do
-		case $a in
-		tier=*) tier=${a#tier=} ;;
-		fast=*) fast=${a#fast=} ;;
-		always=*) always=${a#always=} ;;
-		ignore=*) ignore=${a#ignore=} ;;
-		command=*) command=${a#command=} ;;
-		esac
-	done
-	{
-		printf '[gate.legs]\nlint = "true"\ntest = "sh %s/suite.sh %s"\n\n' "$TG" "$TG_FULL"
-		printf '[versioning]\ntag = "v{version}"\nitem_commit = "v{version}: {title}"\nadmin_prefix = "admin:"\ninsert_segment = 4\n\n'
-		printf '[layout]\nbacklog = "docs/BACKLOG.md"\nspecs_dir = "docs/backlog"\nworktrees = ".wt"\nbranch = "item-v{version}"\n\n'
-		printf '[close]\nmemory = true\n\n'
-		printf '[stamp]\ntest_files = ["t/suite.sh", "t/d/"]\ntest_def = "^ok "\n'
-		[[ -z $tier ]] || printf 'tier = "%s"\n' "$tier"
-		if ((fast)); then
-			printf '\n[stamp.fast]\ncommand = "%s"\n' "$command"
-			[[ $always == none ]] || printf 'always = %s\n' "$always"
-			[[ $ignore == none ]] || printf 'ignore = %s\n' "$ignore"
-		fi
-	} >"$f"
-}
-# make_trepo <dir>: main with the units, lib/ and etc/, tag v1.0.2, and the v1.0.3 branch one item
-# commit that changes lib/x.sh, in .wt/item-v1.0.3; no stamp yet.
-make_trepo() {
-	local dir=$1
-	git init -q -b main "$dir"
-	git -C "$dir" config user.name "Boundary PO"
-	git -C "$dir" config user.email po@example.invalid
-	mkdir -p "$dir/docs/backlog" "$dir/t/d" "$dir/lib" "$dir/etc"
-	printf '# Backlog\n\nEpic one — **v1.0.3 DOING; spec backlog/v1.md** · E0 — v1.0.2 DONE (tag v1.0.2).\n\n| Item | Title | Status |\n|---|---|---|\n| v1.0.1 | First | DONE |\n| v1.0.3 | Third | DOING |\n' >"$dir/docs/BACKLOG.md"
-	printf '# v1 specs\n\n## v1.0.1 — First — DONE\n\n## v1.0.2 — Second — DONE (no bump)\n\n## v1.0.3 — Third — DOING\n\nBody of three.\n' >"$dir/docs/backlog/v1.md"
-	printf '# Changelog\n\n## Unreleased\n\n## Release 1 (2026-01-01): first\n\n### First (v1.0.1)\n\n- the first thing.\n' >"$dir/CHANGELOG.md"
-	printf '# the suite\n# covers: lib/\nok one\n' >"$dir/t/suite.sh"
-	printf '# unit a\n# covers: lib/x.sh\nok a\n' >"$dir/t/d/a.sh"
-	printf '# unit b\n  // covers: lib/\nok b\n' >"$dir/t/d/b.sh"
-	printf '# unit c, no covers line\nok c\n' >"$dir/t/d/c.sh"
-	printf -- '-- unit d\n-- covers: etc/thing\nok d\n' >"$dir/t/d/d.sh"
-	echo x >"$dir/lib/x.sh"
-	echo y >"$dir/lib/y.sh"
-	echo thing >"$dir/etc/thing"
-	git -C "$dir" add -A
-	git -C "$dir" commit -qm init
-	git -C "$dir" tag v1.0.2
-	git -C "$dir" worktree add -q "$dir/.wt/item-v1.0.3" -b item-v1.0.3
-	echo x2 >"$dir/.wt/item-v1.0.3/lib/x.sh"
-	git -C "$dir/.wt/item-v1.0.3" commit -qam "v1.0.3: Third"
-}
-TR=$TMP/tier-1
-TW=$TR/.wt/item-v1.0.3
-make_trepo "$TR"
-TM=$TG/tier.toml && tier_manifest "$TM" tier=fast
-TM_PLAIN=$TG/plain.toml && tier_manifest "$TM_PLAIN"
-tstamp() { "$PO" -C "$TW" --manifest "${TMF:-$TM}" stamp "$@" 2>/dev/null; }
-tier_line() { grep '^tier:' <<<"$1"; }
+out=$(bash -c ". '$KITROOT/lib/po/rig.sh'; rig_silence_limit '$TMP/rig270.toml'" 2>&1) && rc=0 || rc=$?
+[[ $rc == 1 && $out == 'rig: [rig] silence must be an integer, got soon' ]] &&
+	ok "v0.270 rig_silence_limit: a non-integer [rig] silence is refused with exit 1" || bad "v0.270 rig silence non-integer (exit $rc)" "$out"
+# helper
+out=$(bash -c ". '$KITROOT/lib/po/rig.sh'; RIG_T0=\$((SECONDS - 5)); rig_progress hello world" 2>&1 >/dev/null)
+[[ $out =~ ^rig:\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ \+[56]s\ hello\ world$ ]] &&
+	ok "v0.270 rig_progress: one stderr line 'rig: HH:MM:SS +<n>s <msg>', n counted from the source of rig.sh" || bad "v0.270 rig_progress" "$out"
+n270=$(awk -F'\t' '$1 == "tests/run.sh" && $2 ~ /^v0\.270 /' "$OK_LOG" | wc -l)
+[[ $n270 == 14 ]] && ok "v0.270 14 cases, one check each" || bad "v0.270 14 cases, one check each" "$n270 v0.270 checks so far"
 
-# 1: the item changes only lib/x.sh: a.sh and b.sh cover it, c.sh has no line (runs always), the
-# always unit; no full stamp on record yet, then the denominator is the newest full stamp's count.
-out=$(tstamp)
-[[ $(cat "$TG/args") == 't/suite.sh t/d/a.sh t/d/b.sh t/d/c.sh' && $(tier_line "$out") == 'tier: fast, 4 checks, no full count on record' ]] &&
-	grep -q '^gate PASS: lint/test   tests 4 passed$' <<<"$out" &&
-	ok "tier: a fast stamp runs the units that cover the changed file, the unmapped units and the always set, in test_files order" ||
-	bad "tier fast selection" "$out"$'\n--- args\n'"$(cat "$TG/args")"
-out=$(tstamp --tier full)
-[[ $(cat "$TG/args") == "$TG_FULL" && $(tier_line "$out") == 'tier: full' ]] &&
-	ok "tier: --tier full runs the manifest's own test command and names the tier" || bad "tier full" "$out"
-out=$(tstamp)
-[[ $(tier_line "$out") == 'tier: fast, 4 of 5 checks' ]] &&
-	ok "tier: a fast stamp names its count of the newest full stamp's checks" || bad "tier denominator" "$out"
-awk '/^diffstat vs/ { d = NR } /^tests vs/ { v = NR } /^flag:/ { f = NR } /^tier:/ { t = NR } END { exit !(d && v && f && t == f + 1 && t == NR) }' <<<"$out" &&
-	ok "tier: the tier line follows the diffstat, tests-vs-merge-base and flag lines" || bad "tier line place" "$out"
-
-# 2: a changed path no unit covers falls back to full and says which.
-echo other >"$TW/etc/other"
-out=$(tstamp)
-[[ $(cat "$TG/args") == "$TG_FULL" && $(tier_line "$out") == 'tier: full (fast fell back: etc/other is covered by no test)' ]] &&
-	ok "tier: an unmapped changed file (untracked too) makes the fast stamp run full and name the file" || bad "tier fallback" "$out"
-rm -f "$TW/etc/other"
-
-# 3: a changed test file is selected itself, whatever it covers.
-echo 'ok d2' >>"$TW/t/d/d.sh"
-out=$(tstamp)
-[[ $(cat "$TG/args") == 't/suite.sh t/d/a.sh t/d/b.sh t/d/c.sh t/d/d.sh' ]] &&
-	ok "tier: a changed test file is selected and runs whole" || bad "tier changed unit" "$out"$'\n--- args\n'"$(cat "$TG/args")"
-git -C "$TW" checkout -q -- t/d/d.sh
-
-# 4: an ignored path selects nothing and does not fall back; with no always set, nothing selected
-# falls back.
-git -C "$TW" reset -q --hard main
-echo note >>"$TW/CHANGELOG.md"
-echo note >"$TW/docs/notes.md"
-out=$(tstamp)
-[[ $(cat "$TG/args") == 't/suite.sh t/d/c.sh' && $(tier_line "$out") == 'tier: fast, 2 of 5 checks' ]] &&
-	ok "tier: ignored paths (a file and a dir/ prefix) select nothing and do not fall back" || bad "tier ignore" "$out"$'\n--- args\n'"$(cat "$TG/args")"
-git -C "$TW" checkout -q -- CHANGELOG.md && rm -f "$TW/docs/notes.md"
-printf '# unit c, now mapped\n# covers: lib/y.sh\nok c\n' >"$TR/t/d/c.sh"
-git -C "$TR" commit -qam "admin: c is mapped" && git -C "$TW" reset -q --hard main
-echo note >>"$TW/CHANGELOG.md"
-tier_manifest "$TG/noalways.toml" tier=fast always=none
-out=$(TMF=$TG/noalways.toml tstamp)
-[[ $(cat "$TG/args") == "$TG_FULL" && $(tier_line "$out") == 'tier: full (fast fell back: no test selected)' ]] &&
-	ok "tier: an empty selection falls back to full" || bad "tier empty selection" "$out"
-git -C "$TW" checkout -q -- CHANGELOG.md
-echo x3 >"$TW/lib/x.sh" && git -C "$TW" commit -qam "v1.0.3: Third"
-
-# 5: without the key and the flag the block has no tier line (the byte-identical pin of the stamp
-# section above is the proof for a manifest without [stamp.fast]).
-out=$(TMF=$TM_PLAIN tstamp)
-[[ -z $(tier_line "$out") && $(cat "$TG/args") == "$TG_FULL" ]] &&
-	ok "tier: no [stamp] tier and no --tier: a full run and no tier line" || bad "tier default" "$out"
-out=$(TMF=$TM_PLAIN tstamp --tier fast)
-[[ $(tier_line "$out") == 'tier: fast, 3 of 5 checks' ]] && ok "tier: --tier fast overrides a manifest without [stamp] tier" || bad "tier flag fast" "$out"
-
-# 6: the fast stamp's event says so; po events marks it; --trend counts full stamps only.
-ev=$(git -C "$TR" rev-parse --path-format=absolute --git-common-dir)/po-events.jsonl
-grep '"kind":"stamp"' "$ev" | tail -n 1 | grep -qE '"tests":3,"tier":"fast",' &&
-	ok "tier: a fast stamp's event carries \"tier\":\"fast\" after tests" || bad "tier event" "$(tail -n 2 "$ev")"
-grep '"kind":"stamp"' "$ev" | sed -n 2p | grep -q '"tests":5,"load1":' &&
-	ok "tier: a full stamp's event is unchanged (no tier key)" || bad "tier full event" "$(cat "$ev")"
-out=$("$PO" -C "$TR" --manifest "$TM" events 2>&1)
-grep -qE '^[0-9-]+ [0-9:]+ [A-Z+0-9-]+ +stamp +1\.0\.3 +tier-1 +pass +[^ ]+ +[0-9]+s fast ' <<<"$out" &&
-	ok "tier: po events prints fast after a fast stamp's time" || bad "tier events table" "$out"
-TE=$TMP/tier-ev && git init -q -b main "$TE"
-{
-	printf '{"time":"2026-11-10T10:00:00Z","kind":"stamp","item":"1.0","project":"tier-ev","result":"pass","agent":"a","legs":[{"name":"test","result":"pass","seconds":100}],"seconds":110,"tests":10,"load1":1.0,"detail":""}\n'
-	printf '{"time":"2026-11-10T11:00:00Z","kind":"stamp","item":"1.1","project":"tier-ev","result":"pass","agent":"a","legs":[{"name":"test","result":"pass","seconds":10}],"seconds":12,"tests":3,"tier":"fast","load1":1.0,"detail":""}\n'
-} >"$TE/.git/po-events.jsonl"
-out=$(PO_EVENTS_NOW=$(date -u -d 2026-11-11 +%s) "$PO" -C "$TE" --manifest "$TM" events --trend --days 30 --json 2>&1)
-grep -q '"day":"2026-11-10","stamps":1,"tests":10,"test_leg":100' <<<"$out" &&
-	ok "tier: po events --trend skips fast stamps (one full stamp of 10, one fast of 3: 1 stamp, 10, its test leg)" || bad "tier trend" "$out"
-
-# 7: po close wants a full stamp at the tip; a newer fast one beside it is fine.
-rm -f "$TW"/gate-*.txt
-tstamp >/dev/null
-out=$("$PO" -C "$TR" --manifest "$TM" close 1.0.3 2>&1)
-[[ $? == 6 && $out == *'gate-1.txt is a fast stamp; run po stamp --tier full in .wt/item-v1.0.3 (po land does this)'* ]] &&
-	ok "tier: po close with only a fast stamp is refused (6) and names the command" || bad "tier close fast only" "$out"
-tstamp --tier full >/dev/null && tstamp >/dev/null
-out=$("$PO" -C "$TR" --manifest "$TM" close 1.0.3 2>&1)
-[[ $? == 0 && -f $TW/gate-3.txt ]] && ok "tier: po close reuses a full stamp at the tip under a newer fast one" || bad "tier close reuse" "$out"
-echo x4 >"$TW/lib/x.sh" && git -C "$TW" commit -q --amend -am "v1.0.3: Third"
-tstamp >/dev/null
-out=$("$PO" -C "$TR" --manifest "$TM" close 1.0.3 2>&1)
-[[ $? == 6 && $out == *'gate-2.txt does not stamp the branch tip'* ]] &&
-	ok "tier: po close refuses a stale full stamp with the usual message, a newer fast one notwithstanding" || bad "tier close stale full" "$out"
-
-# 8: po land: the dev's fast stamp at the tip is evidence, the land stamps full.
-"$PO" -C "$TR" --manifest "$TM" land record 1.0.3 --spec-met --by dante >/dev/null 2>&1
-out=$("$PO" -C "$TR" --manifest "$TM" land 1.0.3 --dry-run 2>&1)
-grep -q 'stamp *ok' <<<"$out" && grep -qE '9\. stamp: would run lint/test \(full\) in \.wt/item-v1\.0\.3$' <<<"$out" &&
-	ok "tier: land --dry-run accepts a fast stamp at the tip and plans a full stamp" || bad "tier land dry fast" "$out"
-tstamp --tier full >/dev/null && tstamp >/dev/null
-out=$("$PO" -C "$TR" --manifest "$TM" land 1.0.3 --dry-run 2>&1)
-grep -q '9\. stamp: not needed (gate-5\.txt names the tip)' <<<"$out" &&
-	ok "tier: land --dry-run needs no stamp when a full stamp names the tip (a newer fast one notwithstanding)" || bad "tier land dry full" "$out"
-rm -f "$TW/gate-5.txt" "$TW/gate-6.txt"
-tstamp >/dev/null
-: >"$TG/args"
-printf 'Memory: nothing new learned\n' >"$TG/report.md"
-"$PO" -C "$TR" --manifest "$TM" land record 1.0.3 --spec-met --by dante --report-file "$TG/report.md" >/dev/null 2>&1
-out=$("$PO" -C "$TR" --manifest "$TM" land 1.0.3 2>&1)
-code=$?
-[[ $code == 0 && $(cat "$TG/args") == "$TG_FULL" ]] && git -C "$TR" rev-parse -q --verify refs/tags/v1.0.3 >/dev/null &&
-	grep '"kind":"stamp"' "$ev" | tail -n 1 | grep -q '"agent":.*"tests":5,"load1"' &&
-	ok "tier: po land runs the full tier (the manifest's default is fast) and closes on it" || bad "tier land (exit $code)" "$out"$'\n--- args\n'"$(cat "$TG/args")"
-
-# 9: po release <N> --write wants a full stamp at main's tip in the main checkout.
-out=$("$PO" -C "$TR" --manifest "$TM" release 1 --write 2>&1)
-[[ $? == 6 && $out == *"release-1 needs a full stamp at $(git -C "$TR" rev-parse --short main): run po stamp --tier full in $TR"* ]] &&
-	ok "tier: release --write refuses without a full stamp at main's tip" || bad "tier release refuse" "$out"
-"$PO" -C "$TR" --manifest "$TM" stamp --tier full >/dev/null 2>&1
-"$PO" -C "$TR" --manifest "$TM" stamp >/dev/null 2>&1
-out=$("$PO" -C "$TR" --manifest "$TM" release 1 --write 2>&1)
-code=$?
-[[ $code == 0 ]] && grep -q '^### Setup after install' "$TR/CHANGELOG.md" &&
-	ok "tier: release --write runs with a full stamp at main's tip (a newer fast one notwithstanding)" || bad "tier release ok" "$out"
-git -C "$TR" checkout -q -- CHANGELOG.md
-git -C "$TR" commit -q --allow-empty -m "admin: main moves on"
-out=$("$PO" -C "$TR" --manifest "$TM" release 1 --write 2>&1)
-[[ $? == 6 && $out == *'needs a full stamp at'* ]] && ok "tier: release --write refuses a full stamp of an older main tip" || bad "tier release stale" "$out"
-
-# 10: the keys are checked: --tier fast needs [stamp.fast] command; tier is fast or full; the
-# command names {selected}; po doctor offers the keys.
-tier_manifest "$TG/nofast.toml" fast=0
-out=$("$PO" -C "$TR" --manifest "$TG/nofast.toml" stamp --tier fast 2>&1)
-[[ $? == 2 && $out == *'[stamp.fast] command is needed for the fast tier'* ]] && ok "tier: --tier fast without [stamp.fast] command is exit 2" || bad "tier no command" "$out"
-out=$("$PO" -C "$TR" --manifest "$TG/nofast.toml" release 1 --write 2>&1)
-[[ $out != *'needs a full stamp'* ]] && ok "tier: a project without [stamp] tier or [stamp.fast] releases as before" || bad "tier release not opted in" "$out"
-tier_manifest "$TG/badtier.toml" tier=medium
-expect "tier: [stamp] tier other than fast or full is exit 2" 2 'tier must be "fast" or "full"' -- -C "$TR" --manifest "$TG/badtier.toml" status
-tier_manifest "$TG/nosel.toml" command="sh $TG/suite.sh"
-expect "tier: [stamp.fast] command without {selected} is exit 2" 2 'command must contain \{selected\}' -- -C "$TR" --manifest "$TG/nosel.toml" status
-expect "tier: --tier takes fast or full" 1 "stamp: --tier must be fast or full" -- -C "$TR" --manifest "$TM" stamp --tier half
-out=$(HOME=$KH "$PO" doctor 2>&1)
-adopter_block "$KH/ad1" | grep -q '^  adopt  *\[stamp\] tier$' && adopter_block "$KH/ad1" | grep -q '^  adopt  *\[stamp.fast\] command$' &&
-	ok "tier: doctor offers [stamp] tier and [stamp.fast] command" || bad "tier doctor" "$out"
+# ---- the section files (v0.250): tests/test-*.sh, selected by --only like private/tests.d/ ----
+# Each one is sourced here, in the order the sections had in this file, so the fixtures an earlier
+# section of this file builds ($S and $W of the stamp section, $LD and $LM of the land section,
+# $KH of the adopter section) are there when a file reads them. Names and checks are the same as
+# before the split.
+# shellcheck source=tests/test-land-kept.sh
+section_begin tests/test-land-kept.sh && { source "$KITROOT/tests/test-land-kept.sh"; section_end; }
+# shellcheck source=tests/test-tiered-gate.sh
+section_begin tests/test-tiered-gate.sh && { source "$KITROOT/tests/test-tiered-gate.sh"; section_end; }
+# shellcheck source=tests/test-status-stamp.sh
+section_begin tests/test-status-stamp.sh && { source "$KITROOT/tests/test-status-stamp.sh"; section_end; }
+# shellcheck source=tests/test-stamp-lock.sh
+section_begin tests/test-stamp-lock.sh && { source "$KITROOT/tests/test-stamp-lock.sh"; section_end; }
+# shellcheck source=tests/test-stamp-landed.sh
+section_begin tests/test-stamp-landed.sh && { source "$KITROOT/tests/test-stamp-landed.sh"; section_end; }
+# shellcheck source=tests/test-stamp-signal.sh
+section_begin tests/test-stamp-signal.sh && { source "$KITROOT/tests/test-stamp-signal.sh"; section_end; }
+# shellcheck source=tests/test-stamp-live-close.sh
+section_begin tests/test-stamp-live-close.sh && { source "$KITROOT/tests/test-stamp-live-close.sh"; section_end; }
 
 # ---- private test blocks (absent from a public snapshot) -------------------
-# only_wanted <file>...: with --only, every private file named and, in turn,
-# every file a wanted file's "# needs:" lines name, one repo-relative path per line.
-only_wanted() {
-	local -A seen=()
-	local -a todo=("$@")
-	local f n
-	while ((${#todo[@]} > 0)); do
-		f=${todo[0]}
-		todo=("${todo[@]:1}")
-		[[ -z ${seen[$f]:-} ]] || continue
-		seen[$f]=1
-		printf '%s\n' "$f"
-		[[ $f == private/tests.d/* && -f $KITROOT/$f ]] || continue
-		for n in $(head -n 30 "$KITROOT/$f" | sed -n 's/^# needs: //p'); do todo+=("$n"); done
-	done
-}
-_want=''
-((ONLY_SET == 0)) || _want=$(only_wanted "${ONLY[@]}")
-for _t in "$KITROOT"/private/tests.d/*.sh; do
-	((ONLY_SET == 0)) || grep -qxF "private/tests.d/${_t##*/}" <<<"$_want" || continue
-	# shellcheck source=/dev/null
-	[[ -f "$_t" ]] && source "$_t"
+# With --only, of private/tests.d/ only the files named run, with the files their "# needs:" lines
+# name (only_wanted, tests/lib.sh), in the usual order. They ran in the pool (started above); here,
+# once it has ended, each file's output is printed and its counts added in file order, and a
+# "# pool: after" file is sourced in its place. A file that ended the pool's shell early (an exit)
+# ends this runner there, as it did when it was sourced here.
+if [[ -n $POOL_PID ]]; then
+	wait "$POOL_PID"
+	POOL_PID=''
+fi
+for _pool_u in "${POOL_ORDER[@]}"; do
+	if [[ ${POOL_KIND[$_pool_u]} == after ]]; then
+		# shellcheck source=/dev/null
+		section_begin "$_pool_u" && { source "$KITROOT/$_pool_u"; section_end; }
+		continue
+	fi
+	_pool_n=$POOL/${_pool_u##*/}
+	LOADED_UNITS+=("$_pool_u")
+	[[ ! -f $_pool_n.out ]] || cat "$_pool_n.out"
+	[[ ! -f $_pool_n.err ]] || cat "$_pool_n.err" >&2
+	read -r _pool_p _pool_f _pool_b 2>/dev/null <"$_pool_n.counts" || {
+		read -r _pool_rc 2>/dev/null <"$_pool_n.rc" || _pool_rc=1
+		exit "$_pool_rc"
+	}
+	# shellcheck disable=SC2031 # the pool's counts come in from its files, not its variables
+	pass=$((pass + _pool_p)) fail=$((fail + _pool_f)) nblocks=$((nblocks + _pool_b))
 done
 
 # ---- run end ---------------------------------------------------------------

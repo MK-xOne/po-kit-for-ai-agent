@@ -79,6 +79,84 @@ po_item_lines() {
 	fi
 }
 
+# po_fmt_ms <seconds>: 3m12s, the shape of po_fmt_idle one unit down (0m07s
+# under a minute, 75m10s past the hour): every time on an item's stamp lines.
+po_fmt_ms() {
+	printf '%dm%02ds' $(($1 / 60)) $(($1 % 60))
+}
+
+# po_stamp_facts_load: once per report, before po_stamp_facts. PO_ST_GITDIR is
+# the common git dir ("" when there is none) and PO_ST_EVENT[<version>] the
+# newest stamp event, pass or fail, of this project and that item in the live
+# events log: one pass over the log for every item.
+PO_ST_GITDIR=''
+declare -A PO_ST_EVENT=()
+po_stamp_facts_load() {
+	local file line re='"kind":"stamp","item":"([^"\\]+)",'
+	PO_ST_EVENT=()
+	PO_ST_GITDIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || PO_ST_GITDIR=''
+	file=$PO_ST_GITDIR/$PO_EVENTS_NAME
+	[[ -n $PO_ST_GITDIR && -r $file ]] || return 0
+	while IFS= read -r line; do
+		[[ $line =~ $re ]] && PO_ST_EVENT[${BASH_REMATCH[1]}]=$line
+	done < <(grep -F '"kind":"stamp",' -- "$file" 2>/dev/null |
+		grep -F "\"project\":$(po_json_str "$(basename -- "${PO_MAIN_WT:-$PWD}")")," |
+		awk 'match($0, /"kind":"stamp","item":"[^"\\]+",/) { last[substr($0, RSTART, RLENGTH)] = $0 } END { for (k in last) print last[k] }')
+	return 0
+}
+
+# po_stamp_facts <version>: what is known of the item's stamps (v0.248).
+# A stamp running now, from its progress file (po_stamp_progress): PO_ST_LEG
+# the leg it is in ("" when none runs), PO_ST_LEG_SECS and PO_ST_TOTAL_SECS how
+# long that leg and the whole stamp have run. The file counts only while the
+# stamp that wrote it runs (po_stamp_progress_live: the pid is alive and the
+# process is no younger than the stamp, v0.251); one a killed stamp left
+# behind is ignored, its pid dead or reused by another process, and never
+# removed here (status writes nothing). The newest finished stamp, from its
+# event: PO_ST_LAST_LEG its slowest leg among those that ran ("" when the item
+# has no stamp event, or an older one without the run's or the legs' seconds:
+# unknown, never 0), PO_ST_LAST_LEG_SECS that leg's time, PO_ST_LAST_SECS the
+# run's.
+po_stamp_facts() {
+	local v=$1 file pid='' item='' leg='' ls='' ss='' extra='' now line rest name='' best=-1
+	local re='"legs":\[.*\],"seconds":([0-9]+),"(tests|tier|load1|detail)"'
+	PO_ST_LEG='' PO_ST_LEG_SECS=0 PO_ST_TOTAL_SECS=0
+	PO_ST_LAST_LEG='' PO_ST_LAST_LEG_SECS=0 PO_ST_LAST_SECS=0
+	if file=$(po_stamp_progress_file "$v" "$PO_ST_GITDIR") && [[ -r $file ]]; then
+		read -r pid item leg ls ss extra <"$file" 2>/dev/null || true
+		if [[ $pid =~ ^[1-9][0-9]{0,9}$ && $item == "$v" && $leg =~ ^[A-Za-z0-9_.-]+$ && -z $extra &&
+			$ls =~ ^[0-9]{1,12}$ && $ss =~ ^[0-9]{1,12}$ ]] && po_stamp_progress_live "$pid" "$ss"; then
+			now=$(date +%s)
+			PO_ST_LEG=$leg
+			PO_ST_LEG_SECS=$((now > 10#$ls ? now - 10#$ls : 0))
+			PO_ST_TOTAL_SECS=$((now > 10#$ss ? now - 10#$ss : 0))
+		fi
+	fi
+	line=${PO_ST_EVENT[$v]:-}
+	[[ -n $line && $line =~ $re ]] || return 0
+	PO_ST_LAST_SECS=$((10#${BASH_REMATCH[1]}))
+	rest=${line#*\"legs\":\[}
+	while [[ $rest =~ $PO_JSON_LEG_RE ]]; do
+		if [[ ${BASH_REMATCH[3]} != skip && -n ${BASH_REMATCH[5]} ]] && ((10#${BASH_REMATCH[5]} > best)); then
+			best=$((10#${BASH_REMATCH[5]})) name=${BASH_REMATCH[1]}
+		fi
+		rest=${rest#*"${BASH_REMATCH[0]}"}
+	done
+	((best < 0)) || PO_ST_LAST_LEG=$(po_json_unescape "$name") PO_ST_LAST_LEG_SECS=$best
+}
+
+# po_stamp_lines <version>: under an item's worktree line, one line for a
+# stamp running now and one for its newest finished stamp, each only when
+# there is one. They follow the branch line, whose tail the host's status
+# parsers read.
+po_stamp_lines() {
+	po_stamp_facts "$1"
+	[[ -z $PO_ST_LEG ]] || printf '          stamp running: leg %s %s, total %s\n' \
+		"$PO_ST_LEG" "$(po_fmt_ms "$PO_ST_LEG_SECS")" "$(po_fmt_ms "$PO_ST_TOTAL_SECS")"
+	[[ -z $PO_ST_LAST_LEG ]] || printf '          last stamp: %s (slowest leg %s %s)\n' \
+		"$(po_fmt_ms "$PO_ST_LAST_SECS")" "$PO_ST_LAST_LEG" "$(po_fmt_ms "$PO_ST_LAST_LEG_SECS")"
+}
+
 # po_owner_line <version>: the item's owner, when owner_column names one.
 po_owner_line() {
 	local owner
@@ -117,9 +195,14 @@ po_split_tabs() {
 # po_status_json: the DOING items as JSON, `[{"item":"0.9","idle_hours":3,
 # "needs_rebase":false}]`; idle_hours is the whole hours of the same idle
 # time the report shows, null when the item has no worktree; needs_rebase
-# is true when the branch is behind main (v0.181).
+# is true when the branch is behind main (v0.181). An item whose stamp is
+# running adds `"stamp":{"leg":"test","leg_seconds":75,"total_seconds":200}`,
+# and one with a finished stamp `"last_stamp":{"seconds":252,"leg":"test",
+# "leg_seconds":190}` (its newest stamp's time and slowest leg), whole
+# seconds, the facts of the report's two stamp lines; every other item has
+# neither key (v0.248).
 po_status_json() {
-	local rec v h sep='' out='['
+	local rec v h st sep='' out='['
 	while IFS= read -r rec; do
 		[[ -n $rec ]] || continue
 		po_split_tabs "$rec"
@@ -128,7 +211,13 @@ po_status_json() {
 		po_item_lines "$v" idle >/dev/null
 		h=null
 		[[ -z $PO_IDLE_SECS ]] || h=$((PO_IDLE_SECS / 3600))
-		out+="$sep{\"item\":$(po_json_str "$v"),\"idle_hours\":$h,\"needs_rebase\":$PO_NEEDS_REBASE}"
+		po_stamp_facts "$v"
+		st=''
+		[[ -z $PO_ST_LEG ]] ||
+			st+=",\"stamp\":{\"leg\":$(po_json_str "$PO_ST_LEG"),\"leg_seconds\":$PO_ST_LEG_SECS,\"total_seconds\":$PO_ST_TOTAL_SECS}"
+		[[ -z $PO_ST_LAST_LEG ]] ||
+			st+=",\"last_stamp\":{\"seconds\":$PO_ST_LAST_SECS,\"leg\":$(po_json_str "$PO_ST_LAST_LEG"),\"leg_seconds\":$PO_ST_LAST_LEG_SECS}"
+		out+="$sep{\"item\":$(po_json_str "$v"),\"idle_hours\":$h,\"needs_rebase\":$PO_NEEDS_REBASE$st}"
 		sep=,
 	done < <(po_open_items)
 	printf '%s]\n' "$out"
@@ -156,6 +245,7 @@ po_cmd_status() {
 	main_sha=$(po_short "$main")
 	po_worktrees_load
 	po_backlog_load
+	po_stamp_facts_load
 	layout_dir="${PO_MAIN_WT%/}/$(po_get layout.worktrees)"
 	((json == 0)) || {
 		po_status_json
@@ -208,6 +298,7 @@ po_cmd_status() {
 			else
 				po_item_lines "$v"
 			fi
+			po_stamp_lines "$v"
 		done
 	done
 

@@ -50,7 +50,7 @@ po_cmd_prune() {
 	# Worktrees.
 	local -a wt_remove=() wt_stale=() kept=()
 	local -A checked_out=() # branch -> 1, for worktrees that stay
-	local i p b h f rel label why dirty
+	local i p b h f rel label why dirty item
 	for i in "${!PO_WT_PATH[@]}"; do
 		p=${PO_WT_PATH[i]}
 		b=${PO_WT_BRANCH[i]}
@@ -86,6 +86,8 @@ po_cmd_prune() {
 			why="$busy in progress"
 		elif [[ -n $b && -n ${protected[$b]+x} ]]; then
 			why="open item (${protected[$b]})"
+		elif [[ -n $b ]] && item=$(po_unfill "$branch_tpl" "$b" 2>/dev/null) && po_stamp_live_for "$item" >/dev/null; then
+			why="a stamp is running (pid $PO_LIVE_PID)"
 		elif ! po_merged "$h" "$main"; then
 			# Not merged: not prune's business, and not listed.
 			[[ -n $b ]] && checked_out[$b]=1

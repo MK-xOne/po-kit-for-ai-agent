@@ -21,7 +21,15 @@ Three laws, non-negotiable:
   repo's `po.toml`; the same scripts serve every project.
 - **Pushes only when the manifest says so, never writes prose.** The kit pushes
   only through a `[land] push` command the project sets (`po land`); without
-  one it never pushes. The only words the kit ever edits
+  one it never pushes. (`[land] keep_prefixes` lists extra commit-subject
+  prefixes that count as admin commits when `po land` decides to keep a stamp.) A push that fails leaves the close standing (exit 7)
+  and `po land`'s one stdout line says why: `land: PUSH FAILED (exit N) push:
+  <the command> output: <l1> / <l2> / ...`, with the last 5 non-empty lines of
+  the command's output, oldest first (`output: (none)` when it printed
+  nothing). Each line and the command are cut at 200 characters and the whole
+  line at 900 (a cut ends in `...`), control characters become spaces, and
+  the user and password of a URL are shown as `***`; the command's full
+  output still goes to stderr. The only words the kit ever edits
   are an item's STATUS tokens, wherever the backlog keeps them: a table
   cell, a status word in backlog prose, or a spec heading's status word.
   Close records, rulings, founding text and decisions stay human.
@@ -134,6 +142,26 @@ the same from any worktree.
   with no worktree). `--idle <minutes>` also lists the DOING items idle
   longer under `IDLE (n)` and exits 8 after printing everything; without
   it the exit codes are unchanged (3 outranks 8). Read-only.
+  A running `po stamp` shows under its item, after the worktree line, as
+  `stamp running: leg test 1m15s, total 3m20s`: the leg it is in (a gate
+  name, `prepare` for the `[stamp] prepare` lines, `count` for the test
+  count run), how long that leg has run and how long the stamp has run since
+  it got the lock. The stamp writes the line `<pid> <item> <leg> <leg start
+  epoch> <stamp start epoch>` to `po-stamp-progress/<item>` in the
+  repository's common git directory at each leg start and removes the file
+  when it ends by any path, a SIGTERM included; a file whose pid is dead (a
+  SIGKILL) is ignored, never shown, and so is one whose pid is alive but
+  started later than the file's stamp start epoch plus 2 s (a reused pid).
+  The next stamp of the item removes a progress file left by a dead or
+  reused process. An item with a stamp event in the events
+  log also shows `last stamp: 4m12s (slowest leg test 3m10s)`: the newest
+  stamp of that item, pass or fail, its whole time and its longest leg; an
+  event without run seconds or leg seconds gives no line. Both lines print
+  for DOING and held items. `po status --json` gives a DOING item `"stamp":
+  {"leg": "test", "leg_seconds": 75, "total_seconds": 200}` only while its
+  stamp runs and `"last_stamp": {"seconds": 252, "leg": "test",
+  "leg_seconds": 190}` only when there is one; an item with neither has
+  neither key.
 - `po ready` — the ready list from backlog status. Reads the repo's
   candidate file (`[ready] file` in po.toml, JSON lines
   `{item, title?, agents[], depends[], needs_note?}`; one repo may point at
@@ -160,11 +188,13 @@ the same from any worktree.
   HEAD <sha> (<branch>)  dirty <n>
   gate PASS: check/test/clippy/fmt   tests <n> passed
   diffstat vs merge-base(main): <summary>
+  diffstat vs merge-base(main): <summary>; uncommitted: <n> files   # instead, when dirty is above 0
   tests vs merge-base(main): +<A> -<R>   # with [stamp] test_files and test_def
   flag: code changed, no test removed or rewritten (PO: check for pins on replaced behaviour)
   tier: fast, 412 of 3399 checks    # with [stamp] tier or --tier (see Tiers below)
   prepare ran: <line>               # one per [stamp] prepare line
   bin sha256 <hash> (<path>)        # with --bin
+  evidence <path>: <first line>     # one per [stamp] evidence file
   ```
 
   Optional `[stamp] prepare` lines run first (see below), so a format-only
@@ -198,6 +228,23 @@ the same from any worktree.
   disagreeing count, a non-ok summary, or a worktree that changed while
   the gate ran exits 4 and writes no file. `dirty` and that last check
   ignore the stamp files themselves; don't commit them.
+  When `dirty` is above 0 the diffstat line ends `; uncommitted: <n> files`, `<n>` that same `dirty` figure: the summary before it (or `no changes`) is the committed part only.
+
+  **Evidence files.** `[stamp] evidence = ["rig-out/verdict.txt"]` (a one-line
+  array of paths relative to the worktree root: no `..`, no absolute path, each a
+  regular file inside the worktree or its ignored build output) names the files a
+  test rig leaves behind. After the gate, in the same place `--bin` is hashed, `po
+  stamp` reads the first line of each (at most 200 characters, secrets redacted).
+  It must hold the token `commit <id>`, for example `commit 1a2b3c4 ...`, where
+  `<id>` is a lower-case hex prefix of at least 7 characters of HEAD, ends in
+  `-dirty` exactly when the stamp's own `dirty` figure is above 0, and is not
+  `none`. A file that is missing, empty, has no such token or names another
+  commit exits 4 (no file written), the reason naming the path, the id found and the
+  id expected. Each first line is copied into the block as `evidence <path>:
+  <first line>`, after the `bin sha256` line, so a verdict written by another
+  commit cannot sit beside the stamp unnoticed. What follows the id is the
+  project's: the kit judges nothing past the id. Without the key the block is as
+  before.
 
   **Tiers.** `po stamp --tier fast|full` (default `[stamp] tier`, else
   `full`) chooses how much of the suite runs. A *unit* is one test file: each
@@ -285,7 +332,12 @@ the same from any worktree.
   scope are listed and the scope is stopped (a process that ignores SIGTERM
   is killed after 2 seconds), and the stamp fails with `po stamp: <n>
   process(es) left behind by <leg>: <names, first 10>`, nothing written, the
-  command's real exit code and output in the log. A command that leaves
+  command's real exit code and output in the log. A stamp that gets SIGTERM,
+  SIGINT or SIGHUP while a command runs stops that scope, removes its
+  progress file, prints `po stamp: terminated by <signal>; leg <name>
+  stopped` and exits 128 plus the signal; the next stamp stops the
+  `po-stamp-<pid>-<ns>` scopes whose pid is gone (a SIGKILLed stamp's), one
+  line each, and leaves a live stamp's alone. A command that leaves
   nothing behaves as before. Without `systemd-run` the commands run unscoped
   and one warning says leftovers are not detected; `PO_STAMP_NO_SCOPE=1` or
   `[gate] scope = false` turns the scope off (the grace stays).
@@ -537,7 +589,7 @@ the same from any worktree.
   `prepare` leg failed with its tail (the output of every line so far) and
   the full output in the stamp log. Absent or `[]`, `po stamp` is
   unchanged. A value that is not an array of quoted strings, or any key
-  under `[stamp]` other than `prepare`, `slow_after`, `test_files`,
+  under `[stamp]` other than `prepare`, `slow_after`, `lock_wait_secs`, `test_files`,
   `test_def` and `tier`, is a manifest error (2); `po doctor` lists the key as `adopt
   [stamp] prepare` for a manifest without it.
 - `[stamp] test_files` and `[stamp] test_def` — optional, and set together:
@@ -575,10 +627,44 @@ the same from any worktree.
 - `[gate] drain_secs` — an optional integer, seconds (default 5): how long
   `po stamp` keeps reading a command's output after the command has exited.
   Anything but an integer is a manifest error (2).
+- `[rig] silence` — an optional integer, seconds (default 400): how long a test rig may print nothing before a watchdog kills it. `rig_silence_limit` in `lib/po/rig.sh` reads it and refuses (1) a value under 120, twice the 60 s progress interval every rig wait loop keeps.
+- `[gate] display` — an optional key whose only value is `"none"` (absent: the gate may use the display, as before): the gate needs no display of its own. `po stamp` ignores it; any other value is a manifest error (2). A runner that queues display users (the host's `run-scoped`) reads it for `po [-C <dir>] [--manifest <file>] stamp|land` and then takes no display lock for that run. A repo whose tests open windows must start each window through `run-scoped` themselves, so it holds the lock only while it is open.
 - `[gate] scope` — an optional `true`/`false` (default `true`): run each stamp
   command in its own transient user scope to detect processes it leaves
   behind. `false` (or `PO_STAMP_NO_SCOPE=1`) is for hosts without a user
   systemd.
+- `[stamp] lock_wait_secs` — an optional integer, seconds (default 3600).
+  `po stamp` takes an exclusive `flock` on `$PO_STAMP_LOCK` (default
+  `$XDG_RUNTIME_DIR/po-stamp.lock` when that directory is writable, else
+  `${TMPDIR:-/tmp}/po-stamp.lock`: one lock per host and user, not per repo;
+  `/tmp` may be private to a sandbox, so on a shared host set `PO_STAMP_LOCK` to
+  a path every runner can write) after its argument checks and before the first leg, so only one stamp
+  runs its gate at a time; it is released when the stamp ends by any path, a
+  kill included (the legs do not inherit it). The holder writes
+  `<pid> <repo> <item> <start epoch>` into the file. A stamp that cannot take
+  it at once prints `po stamp: queued behind <repo> <item> (pid <n>, running
+  <m> s)` to stderr and waits; its legs are timed from when it got the lock
+  and its block gains a `queued <n>s` line (only when n > 0). After
+  `lock_wait_secs` it exits 75 with `po stamp: lock busy for <n> s, giving up`
+  and writes no gate file. A lock file that cannot be opened prints `po stamp:
+  cannot open the stamp lock <path>; stamps are not serialised` to stderr and
+  the stamp goes on without the lock. `PO_STAMP_LOCK_HELD=1` skips the lock (the legs get
+  it, so a stamp run inside a gate does not deadlock).
+  One lock order (v0.253): a runner that also queues display users takes the
+  stamp lock first and the display second, never the display while it waits
+  for the stamp lock. A stamp that finds `PO_DISPLAY_LOCK_HELD` set (a display
+  lock already held for it) and the stamp lock busy does not wait: it prints
+  `po stamp: the display lock is held (PO_DISPLAY_LOCK_HELD=<display>) and the
+  stamp lock is busy (...); giving up now, ...` and exits 75 with no gate file.
+  A stamp whose item was landed under it refuses instead of failing: after
+  the lock is taken and before the first leg it checks that its worktree
+  still exists and that the item is still DOING, and otherwise prints `po
+  stamp: <item> was landed or removed while this stamp waited (<worktree
+  gone | status DONE>); nothing to stamp`, writes no gate file, releases the
+  lock and exits 6. The same check runs before the lock, and a stamp started
+  in a directory that no longer exists (or `-C` a path that is gone) prints
+  `po: <dir> no longer exists (the item may have been landed); nothing to
+  stamp` and exits 6, not 2. Exit 6 here is a refusal, not a gate failure.
 - `[stamp] slow_after` — an optional integer, seconds (default 300): the
   project's gate time budget; set it per project in its manifest. A stamp
   run that took longer is marked `slow` in `po events` and in the
@@ -923,7 +1009,7 @@ window. `--check` prints the rows the window would show, without a
   `--projects-url` or `PO_DASHBOARD_PROJECTS_URL` (no default; `--projects-url`
   wins; an http(s) URL or a file, like the team feed) reads the projects feed, refreshed
   with the events; a failed fetch keeps the last projects data and says so. The feed is
-  a JSON array of `{project, error?, last_event?, release?, items: [{item, title?, status, agents: [], released?, setup_open?, last_event?, idle_hours?}]}`:
+  a JSON array of `{project, error?, last_event?, release?, items: [{item, title?, status, agents: [], released?, setup_open?, last_event?, idle_hours?, stamp?, last_stamp?}]}`:
   `last_event` is an ISO time or null; an item's own `last_event` (optional, the time of that item's newest event, left out when it has none) feeds the web Projects card; `status` is the item's po status word: TODO,
   DOING and DONE, with PAUSED and BLOCKED counted as DOING, and any other word (HELD)
   listed under All only and counted nowhere; `agents` are the names tied to the item,
@@ -932,6 +1018,11 @@ window. `--check` prints the rows the window would show, without a
   A DOING item's optional `idle_hours` (whole hours since its last event, null or absent when it has no worktree)
   shows on its project-screen row and on the web Projects card as `idle 3h` (`active` under 1 h); 2 hours or more is
   stalled: amber and the word (`idle 3h, stalled`), never the colour alone. A feed without the key renders as before.
+  An open item's optional `stamp` (`{leg, leg_seconds, total_seconds}`, present while its stamp runs) and `last_stamp`
+  (`{seconds, leg, leg_seconds}`), both as `po status --json` gives them, show under its title on the desktop project screen, one
+  muted line each, in the words `po status` prints: `stamp running: leg test 1m15s, total 3m20s` and
+  `last stamp: 4m12s (slowest leg test 3m10s)`. The times are those of the feed and change at its refresh only; a key that
+  is absent or unreadable shows no line.
   A project's light is `active` when its last event is at most 30 minutes old, `idle`
   at most 24 hours old, else `inactive` (null, unreadable or in the future beyond a
   minute is `inactive`). `release` is the project's latest release name, null or absent

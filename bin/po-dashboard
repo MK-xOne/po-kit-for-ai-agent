@@ -596,7 +596,8 @@ def main():
                 return
             screen = core.project_screen(pr, core.project_state_filter(self.pstate, name))
             sig = (screen["text"], [(f["key"], f["count"]) for f in screen["filters"]], core.project_state_filter(self.pstate, name),
-                   [(r["item"], r["title"], r["full"], tuple(r["agents"]), r["setup"]) for r in screen["rows"]], screen["lost"])
+                   [(r["item"], r["title"], r["full"], tuple(r["agents"]), r["setup"], tuple(r["stamp_lines"])) for r in screen["rows"]],
+                   screen["lost"])
             self.projects_stack.set_visible_child_name("screen")
             if sig == self.pscreen_sig:
                 return
@@ -634,7 +635,14 @@ def main():
                 line.add_css_class("po-card")
                 line.add_css_class("po-row")
                 line.append(self.label(r["item"], "po-text", width_chars=6))
-                line.append(self.label(r["title"], "po-text", hexpand=True, ellipsize=3))
+                if r["stamp_lines"]:  # v0.248: a stamp running and the last stamp, muted lines under the title
+                    mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+                    mid.append(self.label(r["title"], "po-text", ellipsize=3))
+                    for text in r["stamp_lines"]:
+                        mid.append(self.label(text, "po-muted", ellipsize=3))
+                    line.append(mid)
+                else:
+                    line.append(self.label(r["title"], "po-text", hexpand=True, ellipsize=3))
                 badge = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
                 badge.append(self.label(r["status"], "po-muted", width_chars=7))
                 if r["note"]:
@@ -937,23 +945,7 @@ def main():
             return False
 
         def on_team(self, text, team):
-            self.team_failed = False
-            self.team_error.set_visible(False)
-            if text != self.team_text:
-                roster = {r.get("agent") for r in self.team}
-                same = core.team_same(self.team if self.team_text is not None else None, team)
-                self.team_text, self.team = text, team
-                if same:  # only the idle minutes moved: no card is rebuilt, the idle texts move on (v0.209)
-                    rows = {r["agent"]: r for r in core.team_rows(team)}
-                    for agent, label in self.team_idle.items():
-                        if rows.get(agent, {}).get("kind") == "idle":
-                            label.set_text(rows[agent]["status"])
-                else:
-                    self.team_redraw.fetched(True)  # redraws now with Team on screen, else when it is shown
-                if {r.get("agent") for r in team} != roster:
-                    self.redraw_reports()  # first-try counts only the roster's agents (v0.143)
-            self.show_status()
-            return False
+            return core.team_arrived(self, text, team)
 
         def show_status(self):
             if self.view == "projects":

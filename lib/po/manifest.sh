@@ -31,6 +31,7 @@ declare -gA PO_SCHEMA=(
 	[gate.test_results_glob]=0
 	[gate.run_sentinel]=0
 	[gate.drain_secs]=0
+	[gate.display]=0
 	[gate.scope]=0
 	[versioning.scheme]=0
 	[versioning.tag]=1
@@ -54,9 +55,12 @@ declare -gA PO_SCHEMA=(
 	[close.changelog]=0
 	[close.changelog_heading]=0
 	[land.push]=0
+	[land.keep_prefixes]=0
 	[stamp.prepare]=0
 	[stamp.slow_after]=0
+	[stamp.lock_wait_secs]=0
 	[stamp.test_files]=0
+	[stamp.evidence]=0
 	[stamp.test_def]=0
 	[stamp.tier]=0
 	[stamp.fast.command]=0
@@ -71,6 +75,7 @@ declare -gA PO_SCHEMA=(
 	[team.usage_file]=0
 	[team.inactive_file]=0
 	[ready.file]=0
+	[rig.silence]=0
 	[dispatch.order]=0
 	[dispatch.notify]=0
 	[serve.web.decisions_url]=0
@@ -87,8 +92,10 @@ declare -gA PO_ARRAYS=(
 	[close.checklist]=1
 	[stamp.prepare]=1
 	[stamp.test_files]=1
+	[stamp.evidence]=1
 	[stamp.fast.always]=1
 	[stamp.fast.ignore]=1
+	[land.keep_prefixes]=1
 	[dispatch.order]=1
 )
 
@@ -105,8 +112,10 @@ declare -gA PO_DEFAULTS=(
 	[layout.main]=main
 	[versioning.tag_style]=light
 	[stamp.slow_after]=300
+	[stamp.lock_wait_secs]=3600
 	[gate.drain_secs]=5
 	[events.live_days]=10
+	[rig.silence]=400
 	[release.source]=none
 	[release.pattern]=release-*
 	[close.changelog_heading]='## Unreleased'
@@ -223,10 +232,27 @@ po_manifest_load() {
 		po_die "$file: [close] changelog_heading must be a \"## heading\" line: ${PO_MANIFEST[close.changelog_heading]}"
 	[[ -z ${PO_MANIFEST[land.push]+x} || -n ${PO_MANIFEST[land.push]} ]] ||
 		po_die "$file: [land] push needs a non-empty \"command\" (or no [land] section: then po land does not push)"
+	if [[ -n ${PO_MANIFEST[land.keep_prefixes]+x} ]]; then
+		local kp
+		while IFS= read -r kp; do
+			[[ -n $kp ]] || po_die "$file: [land] keep_prefixes: an entry must not be empty"
+		done <<<"${PO_MANIFEST[land.keep_prefixes]}"
+	fi
 	[[ -z ${PO_MANIFEST[serve.web.stall_minutes]+x} || ${PO_MANIFEST[serve.web.stall_minutes]} =~ ^[0-9]+$ ]] ||
 		po_die "$file: [serve.web] stall_minutes must be an integer (minutes): ${PO_MANIFEST[serve.web.stall_minutes]}"
 	[[ -z ${PO_MANIFEST[stamp.slow_after]+x} || ${PO_MANIFEST[stamp.slow_after]} =~ ^[0-9]+$ ]] ||
 		po_die "$file: [stamp] slow_after must be an integer (seconds): ${PO_MANIFEST[stamp.slow_after]}"
+	[[ -z ${PO_MANIFEST[stamp.lock_wait_secs]+x} || ${PO_MANIFEST[stamp.lock_wait_secs]} =~ ^[0-9]+$ ]] ||
+		po_die "$file: [stamp] lock_wait_secs must be an integer (seconds): ${PO_MANIFEST[stamp.lock_wait_secs]}"
+	if [[ -n ${PO_MANIFEST[stamp.evidence]+x} ]]; then
+		[[ -n ${PO_MANIFEST[stamp.evidence]//[[:space:]]/} ]] ||
+			po_die "$file: [stamp] evidence needs at least one path"
+		local ev
+		while IFS= read -r ev; do
+			[[ -n $ev && $ev != /* && $ev != */ ]] && [[ /$ev/ != *//* && /$ev/ != */../* && /$ev/ != */./* ]] ||
+				po_die "$file: [stamp] evidence: '$ev' must be a relative file path inside the worktree (no '..', no absolute path)"
+		done <<<"${PO_MANIFEST[stamp.evidence]}"
+	fi
 	[[ ${PO_MANIFEST[stamp.test_files]+x} == "${PO_MANIFEST[stamp.test_def]+x}" ]] ||
 		po_die "$file: [stamp] test_def and test_files go together: set both or neither"
 	[[ -z ${PO_MANIFEST[stamp.test_files]+x} || -n ${PO_MANIFEST[stamp.test_files]//[[:space:]]/} ]] ||
@@ -264,6 +290,8 @@ po_manifest_load() {
 		po_die "$file: [gate] run_sentinel must be \"required\": ${PO_MANIFEST[gate.run_sentinel]}"
 	[[ -z ${PO_MANIFEST[gate.drain_secs]+x} || ${PO_MANIFEST[gate.drain_secs]} =~ ^[0-9]+$ ]] ||
 		po_die "$file: [gate] drain_secs must be an integer (seconds): ${PO_MANIFEST[gate.drain_secs]}"
+	[[ -z ${PO_MANIFEST[gate.display]+x} || ${PO_MANIFEST[gate.display]} == none ]] ||
+		po_die "$file: [gate] display must be \"none\": ${PO_MANIFEST[gate.display]}"
 	local i j
 	for i in "${!PO_TEAM_NAME[@]}"; do
 		[[ -n ${PO_TEAM_NAME[i]} ]] || po_die "$file: [[team.agent]] number $((i + 1)) needs a non-empty \"name\""

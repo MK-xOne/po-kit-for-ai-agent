@@ -256,12 +256,14 @@ po_usage_die() {
 }
 
 main() {
-	local manifest=
+	local manifest='' gone=''
 	while (($# > 0)); do
 		case $1 in
 		-C)
 			(($# >= 2)) || po_usage_die "-C needs a path"
-			cd "$2" || po_die "cannot enter $2"
+			# A path that no longer exists is told apart from one that cannot
+			# be entered: for stamp it is a refusal (below), not an error.
+			cd "$2" 2>/dev/null || { [[ -e $2 ]] && po_die "cannot enter $2"; gone=$2; }
 			shift 2
 			;;
 		--manifest)
@@ -280,6 +282,7 @@ main() {
 	(($# > 0)) || po_usage_die "no command"
 	local cmd=$1
 	shift
+	[[ $cmd == stamp || -z $gone ]] || po_die "cannot enter $gone"
 	# These two work from anywhere and read no manifest of the current repository.
 	case $cmd in
 	version | doctor)
@@ -288,6 +291,12 @@ main() {
 		return
 		;;
 	esac
+	# A stamp whose directory was removed under it (the item was landed): a
+	# refusal, not a gate failure.
+	if [[ $cmd == stamp ]] && { [[ -n $gone ]] || [[ ! -d $PWD ]]; }; then
+		printf 'po: %s no longer exists (the item may have been landed); nothing to stamp\n' "${gone:-$PWD}" >&2
+		exit 6
+	fi
 	git rev-parse --git-dir >/dev/null 2>&1 || po_die "not inside a git repository: $PWD"
 	# Where po was started: stamp works on this worktree, and its paths
 	# are relative to this directory.

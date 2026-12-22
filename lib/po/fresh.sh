@@ -60,6 +60,124 @@ po_commit_line() {
 	printf '  %s  %-13s %s\n' "$(po_short "$1")" "${3:-$(po_commit_class "$1" "$2")}" "$2"
 }
 
+# ---- a stamp kept across an admin-only advance of main (v0.247) ----
+# po land's rule, beside the class it is built on. A passing stamp of a commit
+# stays the evidence for the same change rebased over what main gained, when
+# every commit main gained is ADMIN and changes neither a path the item
+# changes nor a path the gate reads: the gate would see the same files.
+
+# po_fresh_gate_path <path>: success when a change to the repository-relative
+# <path> may change what the gate runs or reads. The manifest file always
+# may. A manifest with [stamp.fast] ignore names the paths no test reads, so
+# every other path may. One without it cannot say: po.toml and anything under
+# lib/, bin/, tests/ or private/ may, and its [stamp] test_files.
+po_fresh_gate_path() {
+	local e
+	[[ $PO_MANIFEST_FILE != "${PO_MAIN_WT%/}/$1" ]] || return 0
+	if [[ -n ${PO_MANIFEST[stamp.fast.ignore]+x} ]]; then
+		! po_stamp_listed "$1" "${PO_MANIFEST[stamp.fast.ignore]}"
+		return
+	fi
+	case $1 in
+	po.toml | lib/* | bin/* | tests/* | private/*) return 0 ;;
+	esac
+	while IFS= read -r e; do
+		e=${e#./}
+		[[ -n ${e//[[:blank:]]/} ]] || continue
+		[[ $1 == "$e" || $1 == "${e%/}/"* ]] && return 0
+	done <<<"${PO_MANIFEST[stamp.test_files]:-}"
+	return 1
+}
+
+# po_fresh_admin_only <base> <main tip> <item base> <item tip>: success when
+# <base> is an ancestor of <main tip> and every commit between them is ADMIN
+# class (by a non-empty admin_prefix), or starts with one of the [land]
+# keep_prefixes (v0.276), and changes neither a path <item base>..<item tip> changes nor a gate
+# path. Sets PO_FRESH_ADV_N (how many commits) and PO_FRESH_ADV_SHORT (their
+# short hashes, oldest first) and PO_FRESH_ADV_KEPT (1 when a commit passed by
+# a kept prefix only); on failure PO_FRESH_ADV_WHY names the commit that breaks
+# the rule. Call it in the shell that reads them.
+PO_FRESH_ADV_N=0 PO_FRESH_ADV_SHORT='' PO_FRESH_ADV_WHY='' PO_FRESH_ADV_KEPT=0
+# shellcheck disable=SC2034 # read by land.sh
+po_fresh_admin_only() {
+	local c s p q k
+	local -a ipaths=() cpaths=()
+	PO_FRESH_ADV_N=0 PO_FRESH_ADV_SHORT='' PO_FRESH_ADV_WHY='' PO_FRESH_ADV_KEPT=0
+	# An empty prefix would class every commit ADMIN.
+	if [[ -z ${PO_MANIFEST[versioning.admin_prefix]:-} ]]; then
+		PO_FRESH_ADV_WHY='the manifest names no [versioning] admin_prefix'
+		return 1
+	fi
+	if ! po_merged "$1" "$2"; then
+		PO_FRESH_ADV_WHY="$(po_short "$1") is not an ancestor of $(po_short "$2")"
+		return 1
+	fi
+	mapfile -d '' -t ipaths < <(git diff -z --name-only --no-renames "$3" "$4" --)
+	while IFS=' ' read -r c s; do
+		[[ -n $c ]] || continue
+		if [[ $(po_commit_class "$c" "$s") != ADMIN* ]]; then
+			k=0
+			while IFS= read -r q; do
+				[[ -z $q || $s != "$q"* ]] || k=1
+			done <<<"${PO_MANIFEST[land.keep_prefixes]:-}"
+			if ((k == 0)); then
+				PO_FRESH_ADV_WHY="$(po_short "$c") is not an admin commit ($s)"
+				return 1
+			fi
+			PO_FRESH_ADV_KEPT=1
+		fi
+		mapfile -d '' -t cpaths < <(git diff-tree -z -r -m --root --no-commit-id --name-only --no-renames "$c")
+		for p in "${cpaths[@]}"; do
+			for q in "${ipaths[@]}"; do
+				[[ $p != "$q" ]] || {
+					PO_FRESH_ADV_WHY="admin commit $(po_short "$c") changes $p, which the item changes too"
+					return 1
+				}
+			done
+			! po_fresh_gate_path "$p" || {
+				PO_FRESH_ADV_WHY="admin commit $(po_short "$c") changes $p, which the gate reads"
+				return 1
+			}
+		done
+		PO_FRESH_ADV_N=$((PO_FRESH_ADV_N + 1))
+		PO_FRESH_ADV_SHORT+="${PO_FRESH_ADV_SHORT:+ }$(po_short "$c")"
+	done < <(git log --reverse --topo-order --format='%H %s' "$1..$2")
+	return 0
+}
+
+# po_fresh_patch_id <base> <tip>: git's stable patch-id of the change between
+# them; empty when they hold the same tree.
+po_fresh_patch_id() {
+	git diff-tree -p --no-color --no-ext-diff --no-textconv --no-renames --binary "$1" "$2" |
+		git patch-id --stable | cut -d ' ' -f 1
+}
+
+# po_fresh_stamp_carried <stamped> <tip> <main tip>: success when <tip> is the
+# commit <stamped> rebased over an admin-only advance of main, so a stamp that
+# names <stamped> is <tip>'s evidence: the two carry the same change (the same
+# stable patch-id over their own bases, and since a patch-id is blind to white
+# space, every path of the change holds the same bytes in both), and every
+# commit between the two bases passes po_fresh_admin_only.
+po_fresh_stamp_carried() {
+	local stamped=$1 tip=$2 tb sb p
+	local -a paths=() specs=()
+	[[ $stamped =~ ^[0-9a-f]{40,64}$ && $stamped != "$tip" ]] || return 1
+	git cat-file -e "$stamped^{commit}" 2>/dev/null || return 1
+	tb=$(git merge-base "$3" "$tip") || return 1
+	sb=$(git merge-base "$stamped" "$tb") || return 1
+	[[ $sb != "$tb" ]] || return 1
+	[[ $(po_fresh_patch_id "$sb" "$stamped") == "$(po_fresh_patch_id "$tb" "$tip")" ]] || return 1
+	mapfile -d '' -t paths < <(
+		git diff -z --name-only --no-renames "$sb" "$stamped" --
+		git diff -z --name-only --no-renames "$tb" "$tip" --
+	)
+	for p in "${paths[@]}"; do
+		specs+=(":(literal)$p")
+	done
+	((${#specs[@]} == 0)) || git diff --quiet --no-ext-diff --no-renames "$stamped" "$tip" -- "${specs[@]}" || return 1
+	po_fresh_admin_only "$sb" "$tb" "$sb" "$stamped"
+}
+
 po_cmd_fresh() {
 	(($# == 1)) || po_usage_die "fresh needs exactly one <version>"
 	[[ $1 != -* ]] || po_usage_die "fresh: unknown argument '$1'"

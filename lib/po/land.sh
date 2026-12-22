@@ -19,7 +19,8 @@
 #   4. the worktree is clean (6: the first dirty path);
 #   5. exactly one item-form commit over the merge-base with main, not a
 #      merge (6: both subjects), or none (a no-change item);
-#   6. the newest gate-<n>.txt names the branch tip, dirty 0, gate PASS (6);
+#   6. the newest gate-<n>.txt names the branch tip, dirty 0, gate PASS (6),
+#      or the commit the tip was rebased from over admin commits only (9a);
 #   7. the main checkout is clean and has an author (6).
 # Then, in order, each step re-checking what it relies on:
 #   8. rebase, when main is not an ancestor of the tip; a conflict is
@@ -27,16 +28,30 @@
 #   9. po stamp in the worktree, unless nothing was rebased and the dev's
 #      stamp names the tip; a failed stamp is exit 4, the worktree left at
 #      the rebased tip (the dev's old tip printed);
+#  9a. main read again (v0.247). When it gained commits the tip lacks, and
+#      every one is an admin commit that changes neither a path the item
+#      changes nor a path the gate reads (po_fresh_admin_only), the tip is
+#      rebased over them (step 8's code, conflict handling included) and the
+#      stamp is kept: it names the tip before this rebase, po close takes it
+#      on the same check (po_fresh_stamp_carried), and the close body names
+#      both commits. Any other advance: a line on stderr saying which commit
+#      breaks the rule, then po close refuses as it always did (5). main is
+#      read once more right before step 11: moved again, the land stops,
+#      REFUSED (6), nothing closed, the branch at its rebased tip;
 #  10. the close body from fixed parts (the stamp line, SPEC MET, the REPORT's
 #      PROPOSED notes and Memory line, else "Memory: nothing new learned");
 #  11. po close <version> --body-file ... [--changelog-file ...] --commit;
 #  12. the worktree and branch, when po close kept them (ignored files);
 #  13. the [land] push command, sh -c in the main checkout (exit 7 on
-#      failure, the boundary standing); none configured: no push;
+#      failure, the boundary standing); none configured: no push. Its output
+#      is kept in a temporary file and shown on stderr when it ends;
 #  14. the record is removed.
 # stdout carries exactly one line, "land: <OUTCOME> ...", with OUTCOME one of
 # OK, REFUSED, CONFLICT, STAMP FAILED, CLOSE FAILED, PUSH FAILED; everything
-# else goes to stderr. --dry-run prints every check as a plan line (ok, or
+# else goes to stderr. The PUSH FAILED line names the cause (v0.245):
+#   land: PUSH FAILED (exit N) push: <the command> output: <l1> / <l2> / ...
+# with the last 5 non-empty lines of the command's output, oldest first, or
+# "output: (none)". --dry-run prints every check as a plan line (ok, or
 # "would refuse: <reason>") and the steps 8-14 as a plan, runs no gate and
 # writes nothing, exit 0 whenever the plan could be printed.
 # Never: resolve a conflict, retry a stamp, amend or reset a commit the dev
@@ -70,6 +85,47 @@ po_land_out() {
 	else
 		printf 'land: %s\n' "$1"
 	fi
+}
+
+# po_land_clean: stdin to stdout, text made fit for the one stdout line: the
+# userinfo of a URL becomes *** (https://user:token@host is printed as
+# https://***@host), po_redact then drops what else has a secret's shape, and
+# every control character left becomes a space, the UTF-8 ones (U+0080 to
+# U+009F) and the line and paragraph separators (U+2028, U+2029) included: a
+# reader that splits lines must find one line. Lines stay lines.
+po_land_clean() {
+	LC_ALL=C tr -d '\000' | LC_ALL=C sed -E 's#://[^/@[:space:]]+@#://***@#g' | po_redact |
+		LC_ALL=C tr '\001-\011\013-\037\177' ' ' |
+		LC_ALL=C awk '{ gsub(/\302[\200-\237]|\342\200[\250\251]/, " "); print }'
+}
+
+# po_land_cut <text> <max>: <text>, or its start ending in "..." when it is
+# longer than <max>; the result is never longer than <max>. Counted in bytes,
+# and never cut inside a UTF-8 character (a reader of the line decodes it).
+po_land_cut() {
+	local LC_ALL=C s=$1
+	if ((${#s} > $2)); then
+		s=${s:0:$2-3}
+		while [[ $s == *[$'\x80'-$'\xbf'] ]]; do s=${s%?}; done
+		[[ $s != *[$'\xc0'-$'\xff'] ]] || s=${s%?}
+		s+=...
+	fi
+	printf '%s' "$s"
+}
+
+# po_land_push_failed <exit code> <command> <output file>: the PUSH FAILED
+# stdout line, one line of 900 characters at most: the exit code, the push
+# command, and the last 5 non-empty lines of its output, oldest first, each
+# (and the command) 200 characters at most.
+po_land_push_failed() {
+	local cmd line shown=''
+	cmd=$(printf '%s\n' "$2" | po_land_clean | paste -sd ' ' -)
+	while IFS= read -r line; do
+		shown+="${shown:+ / }$(po_land_cut "$line" 200)"
+	done < <(po_land_clean <"$3" |
+		LC_ALL=C awk '{ gsub(/^ +| +$/, "") } $0 != "" { l[++n % 5] = $0 } END { for (i = (n > 5 ? n - 4 : 1); i <= n; i++) print l[i % 5] }')
+	po_land_cut "land: PUSH FAILED (exit $1) push: $(po_land_cut "$cmd" 200) output: ${shown:-(none)}" 900
+	printf '\n'
 }
 
 # po_land_refuse <reason>: the stdout line, po close's own refusal, exit 6.
@@ -178,16 +234,30 @@ po_land_stamp_file() {
 	po_stamp_newest "$@"
 }
 
-# po_land_stamp_ok <stamp file> <tip> <branch>: non-zero with the reason on
-# stdout when the stamp does not name <tip> clean with a passing gate.
+# po_land_stamped <stamp file> <branch>: the commit the stamp names clean on
+# <branch>; empty when its first line says anything else.
+po_land_stamped() {
+	local first=''
+	IFS= read -r first <"$1" || true
+	[[ $first =~ ^HEAD\ ([0-9a-f]{40,64})\ \((.*)\)\ \ dirty\ 0$ && ${BASH_REMATCH[2]} == "$2" ]] || return 0
+	printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# po_land_stamp_ok <stamp file> <tip> <branch> [<main tip>]: non-zero with the
+# reason on stdout when the stamp does not name <tip> clean with a passing
+# gate. With <main tip>, a stamp that names the commit <tip> was rebased from
+# over admin commits only (po_fresh_stamp_carried) names the tip too.
 po_land_stamp_ok() {
-	local block first second
+	local block first second stamped
 	block=$(<"$1")
 	first=${block%%$'\n'*} second=${block#*$'\n'}
 	second=${second%%$'\n'*}
 	if [[ $first != "HEAD $2 ($3)  dirty 0" ]]; then
-		printf '%s does not stamp the branch tip %s clean: %s' "${1##*/}" "$(po_short "$2")" "$first"
-		return 1
+		stamped=$(po_land_stamped "$1" "$3")
+		if [[ -z ${4:-} || -z $stamped ]] || ! po_fresh_stamp_carried "$stamped" "$2" "$4"; then
+			printf '%s does not stamp the branch tip %s clean: %s' "${1##*/}" "$(po_short "$2")" "$first"
+			return 1
+		fi
 	fi
 	if [[ $second != 'gate PASS: '* ]]; then
 		printf '%s is not a passing gate: %s' "${1##*/}" "$second"
@@ -195,17 +265,43 @@ po_land_stamp_ok() {
 	fi
 }
 
+# po_land_rebase <worktree> <branch> <tip> <onto> <main>: rebase the branch,
+# at <tip> in its worktree, onto <onto>. A conflict is aborted, the worktree
+# verified back at <tip> clean, and the land ends: CONFLICT, exit 5.
+po_land_rebase() {
+	local wt=$1 branch=$2 tip=$3 onto=$4 main=$5 paths
+	[[ $(git rev-parse "refs/heads/$branch") == "$tip" ]] || po_die "stopped before any write: $branch moved since the checks"
+	printf 'land: rebasing %s (%s) onto %s %s\n' "$branch" "$(po_short "$tip")" "$main" "$(po_short "$onto")" >&2
+	if ! git -C "$wt" rebase "$onto" >&2; then
+		paths=$(git -C "$wt" diff --name-only --diff-filter=U | paste -sd ' ' -)
+		git -C "$wt" rebase --abort >&2 || po_die "the rebase of $branch failed and could not be aborted; the worktree $wt needs a hand"
+		[[ $(git -C "$wt" rev-parse HEAD) == "$tip" && -z $(po_stamp_porcelain "$wt") ]] ||
+			po_die "the rebase of $branch was aborted but $wt is not back at $tip clean; it needs a hand"
+		po_land_out CONFLICT "${paths:-(rebase failed with no conflicting path)}"
+		printf 'po: the rebase of %s onto %s conflicts in: %s; the worktree is as the dev left it, at %s\n' \
+			"$branch" "$main" "${paths:-?}" "$(po_short "$tip")" >&2
+		exit 5
+	fi
+	printf 'land: rebased %s to %s\n' "$branch" "$(po_short "refs/heads/$branch")" >&2
+}
+
 # po_land_body <out> <tag> <title> <stamp file> <tip> <branch> <main> <mtip> <rebased> <record dir>:
-# the close body from fixed parts, no prose.
+# the close body from fixed parts, no prose. When the stamp names another
+# commit than <tip> (v0.247: the tip before a rebase over admin commits), the
+# stamp line names that commit and a "Stamp kept" line names both.
 po_land_body() {
 	local out=$1 tag=$2 title=$3 stamp=$4 tip=$5 branch=$6 main=$7 mtip=$8 rebased=$9 dir=${10}
-	local block second tests='?' reb spec mem='' line in_notes=0
+	local block second tests='?' reb spec mem='' line in_notes=0 stamped
+	stamped=$(po_land_stamped "$stamp" "$branch")
+	[[ -n $stamped ]] || stamped=$tip
 	block=$(<"$stamp")
 	second=${block#*$'\n'}
 	second=${second%%$'\n'*}
 	[[ $second =~ tests\ ([0-9]+)\ passed ]] && tests=${BASH_REMATCH[1]}
 	if ((rebased)); then
 		reb="rebased onto $main $(po_short "$mtip") by po land"
+	elif [[ $stamped != "$tip" ]]; then
+		reb='not rebased before the stamp'
 	else
 		reb='not rebased'
 	fi
@@ -219,7 +315,9 @@ po_land_body() {
 	fi
 	{
 		printf '%s · CLOSED. %s.\n' "$tag" "$(po_land_short_title "$title")"
-		printf 'Stamp: gate PASS, %s tests, HEAD %s (%s), %s, %s\n' "$tests" "$(po_short "$tip")" "$branch" "${stamp##*/}" "$reb"
+		printf 'Stamp: gate PASS, %s tests, HEAD %s (%s), %s, %s\n' "$tests" "$(po_short "$stamped")" "$branch" "${stamp##*/}" "$reb"
+		[[ $stamped == "$tip" ]] ||
+			printf 'Stamp kept: stamp names %s, rebased onto admin commits to %s\n' "$(po_short "$stamped")" "$(po_short "$tip")"
 		printf 'SPEC MET: %s\n' "$spec"
 		if [[ -f $dir/report.md ]]; then
 			while IFS= read -r line || [[ -n $line ]]; do
@@ -330,23 +428,27 @@ po_land_run() {
 
 	# 6. the dev's stamp names the tip (a fast one will do: step 9 stamps
 	# full unless a full stamp names the tip already).
-	local stamp='' stamp_ok=0 full=''
+	local stamp='' stamp_ok=0 full='' names='the tip'
 	reason=''
 	if [[ -n $wt ]]; then
 		stamp=$(po_land_stamp_file "$wt")
 		if [[ -z $stamp ]]; then
 			reason="no po stamp evidence (gate-<n>.txt) in $(po_rel "$wt")"
 		else
-			reason=$(po_land_stamp_ok "$stamp" "$tip" "$branch") || true
+			reason=$(po_land_stamp_ok "$stamp" "$tip" "$branch" "$mtip") || true
 		fi
 		full=$(po_land_stamp_file "$wt" full)
-		if [[ -n $full ]] && po_land_stamp_ok "$full" "$tip" "$branch" >/dev/null; then
+		if [[ -n $full ]] && po_land_stamp_ok "$full" "$tip" "$branch" "$mtip" >/dev/null; then
 			stamp_ok=1 stamp=$full
+		fi
+		if [[ -z $reason && -n $stamp ]]; then
+			x=$(po_land_stamped "$stamp" "$branch")
+			[[ -z $x || $x == "$tip" ]] || names="$(po_short "$x"), the tip before its rebase over admin commits"
 		fi
 	else
 		reason='no worktree'
 	fi
-	po_land_check "$dry" stamp "${stamp##*/} names the tip, gate PASS" "$reason"
+	po_land_check "$dry" stamp "${stamp##*/} names $names, gate PASS" "$reason"
 
 	# 7. the main checkout takes the admin commit.
 	local author=''
@@ -388,6 +490,11 @@ po_land_run() {
 		else
 			printf '  9. stamp: not needed (%s names the tip)\n' "${stamp##*/}"
 		fi
+		printf '     main advance during the stamp: admin-only advances keep the stamp\n'
+		if [[ -n ${PO_MANIFEST[land.keep_prefixes]:-} ]]; then
+			printf '     main advance during the stamp: commits starting with %s count as admin commits\n' \
+				"$(paste -sd ' ' - <<<"${PO_MANIFEST[land.keep_prefixes]}" | sed 's/ / or /g')"
+		fi
 		printf '  10. close body:\n'
 		if [[ -n $stamp ]]; then
 			local body
@@ -413,22 +520,9 @@ po_land_run() {
 	# 8. rebase.
 	local old_tip=$tip rebased=0
 	if ((rebase_needed)); then
-		[[ $(git rev-parse "refs/heads/$branch") == "$tip" ]] || po_die "stopped before any write: $branch moved since the checks"
-		printf 'land: rebasing %s (%s) onto %s %s\n' "$branch" "$(po_short "$tip")" "$main" "$(po_short "$mtip")" >&2
-		if ! git -C "$wt" rebase "refs/heads/$main" >&2; then
-			local paths
-			paths=$(git -C "$wt" diff --name-only --diff-filter=U | paste -sd ' ' -)
-			git -C "$wt" rebase --abort >&2 || po_die "the rebase of $branch failed and could not be aborted; the worktree $wt needs a hand"
-			[[ $(git -C "$wt" rev-parse HEAD) == "$tip" && -z $(po_stamp_porcelain "$wt") ]] ||
-				po_die "the rebase of $branch was aborted but $wt is not back at $tip clean; it needs a hand"
-			po_land_out CONFLICT "${paths:-(rebase failed with no conflicting path)}"
-			printf 'po: the rebase of %s onto %s conflicts in: %s; the worktree is as the dev left it, at %s\n' \
-				"$branch" "$main" "${paths:-?}" "$(po_short "$tip")" >&2
-			exit 5
-		fi
+		po_land_rebase "$wt" "$branch" "$tip" "refs/heads/$main" "$main"
 		tip=$(git rev-parse "refs/heads/$branch")
 		rebased=1
-		printf 'land: rebased %s to %s\n' "$branch" "$(po_short "$tip")" >&2
 	fi
 
 	# 9. stamp.
@@ -454,6 +548,29 @@ po_land_run() {
 		stamp=$(po_land_stamp_file "$wt" full)
 	fi
 
+	# 9a. main, read again: an admin-only advance keeps the stamp.
+	local now kept=0 kinds
+	now=$(git rev-parse -q --verify "refs/heads/$main^{commit}") || po_die "no branch '$main' (manifest [layout] main)"
+	if ! po_merged "$now" "$tip"; then
+		local base
+		base=$(git merge-base "$now" "$tip") || po_die "$branch shares no history with $main"
+		if po_fresh_admin_only "$base" "$now" "$base" "$tip"; then
+			x=$tip
+			po_land_rebase "$wt" "$branch" "$tip" "$now" "$main"
+			tip=$(git rev-parse "refs/heads/$branch")
+			kept=1
+			kinds='admin'
+			((PO_FRESH_ADV_KEPT == 0)) || kinds='admin or spec'
+			printf 'land: main advanced by %s %s commit(s) during the stamp (%s); rebased %s to %s, stamp kept\n' \
+				"$PO_FRESH_ADV_N" "$kinds" "$PO_FRESH_ADV_SHORT" "$(po_short "$x")" "$(po_short "$tip")" >&2
+		else
+			printf 'land: main advanced during the stamp; the stamp is not kept: %s\n' "$PO_FRESH_ADV_WHY" >&2
+		fi
+	fi
+	local carried
+	carried=$(po_land_stamped "$stamp" "$branch")
+	[[ $carried != "$tip" ]] || carried=''
+
 	# 10. the close body.
 	local body
 	body=$(mktemp "${TMPDIR:-/tmp}/po-land-body.XXXXXX") || po_die "could not make a temporary file"
@@ -466,8 +583,13 @@ po_land_run() {
 	[[ ! -f $dir/changelog.md ]] || close+=(--changelog-file "$dir/changelog.md")
 	close+=(--commit)
 	local cout ccode=0 admin='?'
+	if ((kept)) && [[ $(git rev-parse -q --verify "refs/heads/$main^{commit}") != "$now" ]]; then
+		printf 'po: %s moved again while the land rebased over its admin commits; nothing is closed, %s is at the rebased tip %s, clean (the stamp names %s)\n' \
+			"$main" "$(po_rel "$wt")" "$(po_short "$tip")" "$(po_short "$carried")" >&2
+		po_land_refuse "main moved twice during the stamp; run po land again"
+	fi
 	printf 'land: po close %s --commit\n' "$version" >&2
-	cout=$("${close[@]}" 2>&1) || ccode=$?
+	cout=$(PO_LAND_STAMPED_TIP=$carried "${close[@]}" 2>&1) || ccode=$?
 	printf '%s\n' "$cout" >&2
 	[[ $cout =~ admin\ commit\ ([0-9a-f]+)\  ]] && admin=${BASH_REMATCH[1]}
 	if ((ccode != 0)); then
@@ -477,7 +599,10 @@ po_land_run() {
 
 	# 12. what po close kept: this item's worktree and branch only.
 	if [[ $cout == *$'\n'kept\ * || $cout == kept\ * ]]; then
-		if [[ -d $wt ]]; then
+		if [[ -d $wt ]] && po_stamp_live_for "$version" >/dev/null; then
+			printf 'po: warning: a stamp (pid %s, leg %s) is running in %s; kept it, po prune lists it\n' \
+				"$PO_LIVE_PID" "$PO_LIVE_LEG" "$(po_rel "$wt")" >&2
+		elif [[ -d $wt ]]; then
 			git -C "$wt" clean -fdXq >&2 || true
 			if git worktree remove "$wt" >&2 2>&1; then
 				printf 'land: removed worktree %s\n' "$(po_rel "$wt")" >&2
@@ -490,16 +615,22 @@ po_land_run() {
 		fi
 	fi
 
-	# 13. push.
-	local pushed=none pcode=0
+	# 13. push. Its output goes to a file, not a pipe (a process the command
+	# leaves behind, an ssh master, would keep a pipe open and the land
+	# waiting), and from the file to stderr once the command has ended.
+	local pushed=none pcode=0 pout
 	if [[ -n $push ]]; then
+		pout=$(mktemp "${TMPDIR:-/tmp}/po-land-push.XXXXXX") || po_die "could not make a temporary file"
+		# shellcheck disable=SC2064 # expand now: the files are fixed
+		trap "rm -f -- '$body' '$pout'" EXIT
 		printf 'land: push: %s\n' "$push" >&2
 		(
 			cd "$PO_MAIN_WT" || exit 2
-			exec env PO_VERSION="$version" PO_TAG="$tag" PO_REPO="$PO_MAIN_WT" PO_ADMIN_COMMIT="$(git rev-parse "refs/heads/$main")" sh -c "$push" </dev/null >&2
-		) || pcode=$?
+			exec env PO_VERSION="$version" PO_TAG="$tag" PO_REPO="$PO_MAIN_WT" PO_ADMIN_COMMIT="$(git rev-parse "refs/heads/$main")" sh -c "$push"
+		) </dev/null >"$pout" 2>&1 || pcode=$?
+		cat -- "$pout" >&2
 		if ((pcode != 0)); then
-			po_land_out 'PUSH FAILED' "(exit $pcode)"
+			po_land_push_failed "$pcode" "$push" "$pout"
 			printf 'po: the push command exited %s; the close stands (tag %s, admin commit %s), nothing is rolled back; a human pushes\n' "$pcode" "$tag" "$admin" >&2
 			exit 7
 		fi

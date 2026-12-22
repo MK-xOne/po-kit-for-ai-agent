@@ -8,7 +8,8 @@
 #     commit at all (a no-change item: its worktree clean too) (6);
 #   - main is an ancestor of the branch, i.e. po fresh passes (5);
 #   - the highest gate-<n>.txt in its worktree names the branch tip, clean
-#     (dirty 0), gate PASS (6);
+#     (dirty 0), gate PASS (6); from po land only (v0.247), it may name the
+#     commit the tip was rebased from over admin commits (fresh.sh's rule);
 #   - its tag, and the --next item's branch, tag and worktree, are free (6).
 # Then, with --commit, in order: fast-forward main to the branch; tag the
 # tip (by default a bare lightweight tag — written with update-ref, so tag.gpgSign
@@ -135,6 +136,7 @@ po_cmd_close() {
 		[[ ${PO_WT_BRANCH[i]} == "$branch" && " ${PO_WT_FLAGS[i]} " != *' prunable '* ]] && wt=${PO_WT_PATH[i]}
 	done
 	[[ -n $wt ]] || po_refuse "$branch has no worktree, so no po stamp evidence"
+	po_stamp_live_refuse "$wt" "$version"
 	newest=$(po_stamp_newest "$wt")
 	[[ -n $newest ]] || po_refuse "no po stamp evidence (gate-<n>.txt) in $(po_rel "$wt")"
 	stamp=$(po_stamp_newest "$wt" full)
@@ -143,8 +145,16 @@ po_cmd_close() {
 	block=$(<"$stamp")
 	local first=${block%%$'\n'*} second=${block#*$'\n'}
 	second=${second%%$'\n'*}
-	[[ $first == "HEAD $tip ($branch)  dirty 0" ]] ||
-		po_refuse "$(po_rel "$stamp") does not stamp the branch tip $tip clean: $first"
+	# v0.247: po land names (PO_LAND_STAMPED_TIP) the commit its stamp names
+	# when it rebased the stamped tip over admin commits; that stamp stands
+	# when the check here agrees. By hand the stamp names the tip, or nothing.
+	local carried=''
+	if [[ $first != "HEAD $tip ($branch)  dirty 0" ]]; then
+		carried=${PO_LAND_STAMPED_TIP:-}
+		if [[ -z $carried || $first != "HEAD $carried ($branch)  dirty 0" ]] || ! po_fresh_stamp_carried "$carried" "$tip" "$mtip"; then
+			po_refuse "$(po_rel "$stamp") does not stamp the branch tip $tip clean: $first"
+		fi
+	fi
 	[[ $second == 'gate PASS: '* ]] || po_refuse "$(po_rel "$stamp") is not a passing gate: $second"
 	if ((nochange)); then
 		x=$(po_stamp_porcelain "$wt" | wc -l)
@@ -246,6 +256,8 @@ po_cmd_close() {
 	printf 'main      %s  %s (local; po never fetches or pushes)\n' "$main" "$(po_short "$mtip")"
 	printf 'fresh     %s\n' "$(grep '^FRESH' <<<"$fresh_out")"
 	printf 'evidence  %s\n' "$(po_rel "$stamp")"
+	[[ -z $carried ]] ||
+		printf 'carried   the stamp names %s; %s is that commit rebased over admin commits by po land\n' "$(po_short "$carried")" "$(po_short "$tip")"
 	printf '%s\n' "$block" | sed 's/^/          /'
 	po_setup_plan_line
 	[[ ${PO_MANIFEST[close.memory]:-false} != true ]] ||
